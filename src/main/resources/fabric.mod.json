@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "meridian_roads",
+  "version": "${version}",
+  "name": "经脉 - 铺路",
+  "contact": {
+    "homepage": "https://github.com/Kizunad/Kizuna-Meridian-Roads",
+    "sources": "https://github.com/Kizunad/Kizuna-Meridian-Roads",
+    "issues": "https://github.com/Kizunad/Kizuna-Meridian-Roads/issues"
+  },
+  "description": "Post roads between waystations and footpaths between villages and wuxia sites, planned off-thread and laid as chunks generate.\n驿站之间的官道、村子和江湖据点之间的小路：后台规划，跟着区块生成铺设，已生成的区块慢慢补铺。",
+  "authors": [
+    "Kizunad"
+  ],
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "environment": "*",
+  "depends": {
+    "java": ">=25",
+    "minecraft": "26.2",
+    "fabricloader": ">=0.20.1",
+    "fabric-api": "*",
+    "meridian_wild_houses": "*",
+    "meridian_story": "*"
+  },
+  "entrypoints": {
+    "main": [
+      "dev.kizuna.meridian.roads.RoadsMod"
+    ]
+  }
+}

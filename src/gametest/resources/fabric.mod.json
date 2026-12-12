@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "meridian_roads_gametest",
+  "version": "1.0.0",
+  "environment": "*",
+  "entrypoints": {
+    "fabric-gametest": [
+      "dev.kizuna.meridian.roads.world.RoadsGameTest"
+    ]
+  },
+  "depends": {
+    "meridian_roads": "*"
+  }
+}
