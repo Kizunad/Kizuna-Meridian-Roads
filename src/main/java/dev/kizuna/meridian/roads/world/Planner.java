@@ -457,7 +457,14 @@ final class Planner {
         record(terrain);
         logRoute(id, started, expanded, terrain, Math.round(Smoother.length(smooth)) + " 格");
         stats.routesPlanned.incrementAndGet();
-        Route planned = Route.planned(id, kind, from, to, smooth, pavilion, crossings);
+        // 两头是原版村庄（含起点村）的，村子四周论剑观武台的候选地记成软地带。
+        List<Rect> villages = new ArrayList<>();
+        for (Settlement end : new Settlement[] {a, b}) {
+            if (end != null && end.kind() == Settlement.Kind.VILLAGE) {
+                villages.add(end.bounds());
+            }
+        }
+        Route planned = Route.planned(id, kind, from, to, smooth, pavilion, crossings, villages);
         // 路面格子和路牌的字在这里（规划线程）先算好，铺的时候不在主线程算。
         planned.cells();
         planned.signs();

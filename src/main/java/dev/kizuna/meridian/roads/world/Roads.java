@@ -30,6 +30,8 @@ public final class Roads {
     /** 玩家所在区域四周几块区域要规划。 */
     private static final int PLAN_REACH = 1;
     private static final int SCHEDULE_EVERY = 20;
+    /** 隔几刻重抄一次剧情占地（剧情先定址、过好些刻才动土，这点延迟碰不上）。 */
+    private static final int KEEPOUT_EVERY = 10;
     /** 一块区域规划出错后，隔这么多刻再试。 */
     private static final int RETRY = 6000;
     private static volatile Roads current;
@@ -48,6 +50,8 @@ public final class Roads {
     private final Map<Long, Integer> retryAt = new HashMap<>();
     private CompletableFuture<List<Planner.Planned>> jianghuJob;
     private int ticks;
+    /** 铺路不碰的剧情占地和起点村钟旁，主线程每刻抄一份，世界生成线程只读。 */
+    private volatile Keepout.Snapshot keepout = Keepout.Snapshot.EMPTY;
 
     private Roads(ServerLevel level) {
         this.level = level;
@@ -79,6 +83,15 @@ public final class Roads {
         LOGGER.info("铺路：后台预读路亭模板 {} 种，用了 {} ms", found, (System.nanoTime() - started) / 1_000_000);
     }
 
+    Keepout.Snapshot keepout() {
+        return keepout;
+    }
+
+    /** 测试用：马上重抄一份剧情占地（不等下一刻）。 */
+    public void refreshKeepout() {
+        keepout = Keepout.refresh(level);
+    }
+
     public static Roads current() {
         return current;
     }
@@ -101,6 +114,9 @@ public final class Roads {
 
     public void tick() {
         ticks++;
+        if (ticks % KEEPOUT_EVERY == 1) {
+            keepout = Keepout.refresh(level);
+        }
         collect();
         if (paving) {
             backfill.tick(level, index);
@@ -185,6 +201,8 @@ public final class Roads {
             layout.sites().forEach(site -> site.bounds().ifPresent(box -> boxes.add(Forecast.rect(box))));
             layout.waysides().stream().filter(side -> !side.abandoned()).forEach(side -> boxes.add(Forecast.rect(side.bounds())));
         });
+        // 剑冢、客栈、论剑观武台这些已经定址或建成的剧情建筑，规划时也绕开（铺的时候另外再查一遍）。
+        keepout.claims().forEach(boxes::add);
         return boxes;
     }
 

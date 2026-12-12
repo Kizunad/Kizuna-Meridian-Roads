@@ -2,6 +2,8 @@ package dev.kizuna.meridian.roads.world;
 
 import dev.kizuna.meridian.roads.plan.Raster;
 import dev.kizuna.meridian.roads.plan.RoadKind;
+import dev.kizuna.meridian.story.api.JianghuSites;
+import dev.kizuna.meridian.story.api.StoryClaims;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -21,6 +23,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
 
 /**
  * 真实地形上量铺路的性能并拍照。系统属性（build.gradle 把 -Proads.xxx 传成 -Dmeridian.roads.xxx）：
@@ -28,7 +31,8 @@ import net.minecraft.world.level.levelgen.Heightmap;
  *   <li>{@code meridian.roads.disabled=true}：整套不开，量「不开路」的对照；这时 area、flight 要给（取开路那一轮报告里的）。</li>
  *   <li>{@code meridian.roads.area=cx,cz}：量生成的 32×32 区块窗口的西北角区块；不给就沿路网挑一片。</li>
  *   <li>{@code meridian.roads.flight=x1,z1;x2,z2;…}：跑图的航线；不给就取窗口所在那条路。</li>
- *   <li>{@code meridian.roads.round=名字}：这一轮的名字，报告和截图带上它。</li>
+ *   <li>{@code meridian.roads.round=名字}：这一轮的名字，报告和截图带上它。以 keepout 开头的只拍避让对照
+ *       （剑冢和起点村，见 {@link #keepoutShots}），不量性能。</li>
  * </ul>
  * 报告写在运行目录里 {@code roads-client-results.txt}，第一行 success=true；开路轮另把窗口和航线留在上一级，给不开路的对照轮用。
  */
@@ -68,6 +72,12 @@ public final class RoadsClientTest implements FabricClientGameTest {
     /** 开路轮把窗口和航线留在运行目录上一层，给随后不开路的对照轮用。 */
     private static final String WINDOW_FILE = "../roads-client-window.txt";
 
+    /** 避让对照：等剑冢建成、江湖布局定好最多多少刻。 */
+    private static final int KEEPOUT_TIMEOUT = 20 * 60 * 8;
+    /** 穿过剑冢的那条试验官道，两头各伸出剑冢多远。 */
+    private static final int GRAVE_REACH = 40;
+    private static final int GRAVE_AERIAL = 60;
+
     private static final AtomicBoolean RECORDING = new AtomicBoolean();
     private static final List<Long> TICKS = new ArrayList<>();
     private static long tickStarted;
@@ -104,6 +114,13 @@ public final class RoadsClientTest implements FabricClientGameTest {
             });
             BlockPos spawn = host.computeOnServer(server -> server.overworld().getRespawnData().globalPos().pos());
             report.append("出生点 ").append(spawn.toShortString()).append('\n');
+            if (ROUND.startsWith("keepout")) {
+                report.append(waitPlanning(context, world, "出生点"));
+                report.append(keepoutShots(context, world));
+                write("roads-client-" + ROUND + ".txt", report.toString());
+                write("roads-client-results.txt", "success=true\n" + report);
+                return;
+            }
 
             // 一、规划：玩家站在出生点，等出生点四周的区域在后台规划完；量规划期间的刻耗时和区块数。
             if (!DISABLED) {
@@ -150,6 +167,76 @@ public final class RoadsClientTest implements FabricClientGameTest {
             write("roads-client-" + ROUND + ".txt", report.toString());
             write("roads-client-results.txt", "success=true\n" + report);
         }
+    }
+
+    /**
+     * 避让对照（12-13 发布阻塞，修前修后同一份测试代码各跑一轮）：
+     * <ol>
+     *   <li>剑冢：等剧情把剑冢建成，再收下一条东西向穿过它的试验官道，补铺完从正上方和斜侧各拍一张；</li>
+     *   <li>起点村：出生点四周规划、补铺完，从起点（村钟旁）正上方拍一张。</li>
+     * </ol>
+     */
+    private static String keepoutShots(ClientGameTestContext context, TestSingleplayerContext world) {
+        var host = world.getServer();
+        StringBuilder text = new StringBuilder();
+        context.runOnClient(client -> {
+            client.options.renderDistance().set(SHOT_DISTANCE);
+            client.options.broadcastOptions();
+        });
+        Optional<BoundingBox> grave = Optional.empty();
+        Optional<BlockPos> bell = Optional.empty();
+        for (int waited = 0; waited < KEEPOUT_TIMEOUT && (grave.isEmpty() || bell.isEmpty()); waited += SETTLE) {
+            grave = host.computeOnServer(server -> StoryClaims.of(server.overworld()).stream()
+                    .filter(claim -> claim.key().startsWith("grave") && claim.state() == StoryClaims.State.BUILT)
+                    .map(StoryClaims.Claim::box).findFirst());
+            bell = host.computeOnServer(server -> JianghuSites.of(server.overworld()).flatMap(layout -> layout.sites().stream()
+                    .filter(site -> site.key().equals(JianghuSites.START)).map(JianghuSites.Site::anchor).findFirst()));
+            context.waitTicks(SETTLE);
+        }
+        if (grave.isPresent()) {
+            BoundingBox box = grave.get();
+            int cx = (box.minX() + box.maxX()) / 2;
+            int cz = (box.minZ() + box.maxZ()) / 2;
+            int west = box.minX() - GRAVE_REACH;
+            int east = box.maxX() + GRAVE_REACH;
+            text.append("剑冢占地 ").append(box).append('\n');
+            host.runCommand("tp @a " + cx + " " + FLIGHT_Y + " " + cz);
+            context.waitTicks(SETTLE);
+            waitRender(world);
+            Route route = Route.planned("test:keepout-grave", RoadKind.TRUNK, "剑冢西", "剑冢东",
+                    List.of(new int[] {west, cz}, new int[] {east, cz}), Optional.empty(), new int[0]);
+            host.runOnServer(server -> Roads.current().adoptForTest(route, Forecast.regionOf(cx), Forecast.regionOf(cz)));
+            int waited = 0;
+            while (waited < BACKFILL_TIMEOUT && !route.paved.containsAll(route.chunks())) {
+                context.waitTick();
+                waited++;
+            }
+            text.append("穿过剑冢的试验官道：").append(route.paved.size()).append('/').append(route.chunks().size())
+                    .append(" 块铺完，等了 ").append(waited).append(" 刻\n");
+            int ground = host.computeOnServer(server -> server.overworld().getHeight(Heightmap.Types.WORLD_SURFACE, cx, cz));
+            shoot(context, world, "roads-keepout-grave-aerial-" + ROUND, new BlockPos(cx, ground + GRAVE_AERIAL, cz + 1),
+                    new BlockPos(cx, ground, cz), 90);
+            shoot(context, world, "roads-keepout-grave-side-" + ROUND, new BlockPos(cx - 6, ground + 18, cz + 34),
+                    new BlockPos(cx, ground, cz), 0);
+        } else {
+            text.append("剑冢：").append(KEEPOUT_TIMEOUT).append(" 刻内没建成\n");
+        }
+        if (bell.isPresent()) {
+            BlockPos at = bell.get();
+            text.append("起点（村钟旁）").append(at.toShortString()).append('\n');
+            host.runCommand("tp @a " + at.getX() + " " + FLIGHT_Y + " " + at.getZ());
+            context.waitTicks(SETTLE);
+            waitRender(world);
+            for (int waited = 0; waited < BACKFILL_TIMEOUT && host.computeOnServer(server -> Roads.current().pendingBackfill() > 0); waited++) {
+                context.waitTick();
+            }
+            int ground = host.computeOnServer(server -> server.overworld().getHeight(Heightmap.Types.WORLD_SURFACE, at.getX(), at.getZ()));
+            shoot(context, world, "roads-keepout-bell-aerial-" + ROUND, new BlockPos(at.getX(), ground + AERIAL, at.getZ() + 1),
+                    new BlockPos(at.getX(), ground, at.getZ()), 90);
+        } else {
+            text.append("起点：").append(KEEPOUT_TIMEOUT).append(" 刻内江湖布局没定\n");
+        }
+        return text.toString();
     }
 
     private static String waitPlanning(ClientGameTestContext context, TestSingleplayerContext world, String where) {

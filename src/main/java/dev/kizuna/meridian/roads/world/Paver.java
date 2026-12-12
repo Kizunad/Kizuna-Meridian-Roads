@@ -1,6 +1,7 @@
 package dev.kizuna.meridian.roads.world;
 
 import dev.kizuna.meridian.roads.plan.Raster;
+import dev.kizuna.meridian.roads.plan.Rect;
 import dev.kizuna.meridian.roads.plan.RoadKind;
 import java.util.HashMap;
 import java.util.List;
@@ -75,6 +76,8 @@ public final class Paver {
         private int next;
         private int stage;
         private int layer;
+        /** 这块里原版结构各部件的包围盒，量地面那一段第一份现查。 */
+        private List<BoundingBox> structures;
 
         Job(Route route, long chunk) {
             this.route = route;
@@ -84,9 +87,15 @@ public final class Paver {
 
         /** 做至多 budget 格（量地面、铺路面），或立一块牌，或落一份路亭；做完返回 true。 */
         boolean step(WorldGenLevel level, int flags, int budget) {
+            // 剧情占地和起点村钟旁：每份取最新的快照（补铺排队时还没登记的，开铺时登记了也要让开）。
+            Roads roads = Roads.current();
+            Keepout.Snapshot keep = roads == null ? Keepout.Snapshot.EMPTY : roads.keepout();
             switch (stage) {
                 case 0 -> {
                     // 先量这块里各格的原地面（分份量），量完再算垫坑。
+                    if (structures == null) {
+                        structures = Keepout.structures(level, chunk);
+                    }
                     int end = Math.min(cells.size(), next + budget);
                     for (int i = next; i < end; i++) {
                         Raster.Cell cell = cells.get(i);
@@ -102,7 +111,7 @@ public final class Paver {
                 case 1 -> {
                     int end = Math.min(cells.size(), next + budget);
                     for (int i = next; i < end; i++) {
-                        cell(level, route, cells.get(i), ground, flags);
+                        cell(level, route, cells.get(i), ground, flags, keep, structures);
                     }
                     next = end;
                     if (next >= cells.size()) {
@@ -115,14 +124,17 @@ public final class Paver {
                 case 2 -> {
                     // 一份立一块牌。
                     if (next < signs.size()) {
-                        post(level, signs.get(next++), flags);
+                        Waysides.Sign sign = signs.get(next++);
+                        if (!kept(route, keep, sign.x(), sign.z()) && !kept(route, keep, sign.postX(), sign.postZ())) {
+                            post(level, sign, flags);
+                        }
                     }
                     if (next >= signs.size()) {
                         stage = route.pavilion.isPresent() ? 3 : 4;
                     }
                 }
                 case 3 -> {
-                    if (pavilion(level, route, route.pavilion.orElseThrow(), chunk, layer, flags)) {
+                    if (pavilionKept(route, keep) || pavilion(level, route, route.pavilion.orElseThrow(), chunk, layer, flags)) {
                         stage = 4;
                     }
                     layer += LAYERS;
@@ -171,10 +183,30 @@ public final class Paver {
         return filled;
     }
 
-    private static void cell(WorldGenLevel level, Route route, Raster.Cell cell, Map<Long, Integer> grounds, int flags) {
+    /** 牌立不立：剧情占地、起点村钟旁、软地带里都不立。 */
+    private static boolean kept(Route route, Keepout.Snapshot keep, int x, int z) {
+        return keep.blocks(x, z) || route.soft(x, z);
+    }
+
+    /** 路亭落不落：整座碰上剧情占地、起点村钟旁或软地带就整座不落（各块判得一样，不会落半座）。 */
+    private static boolean pavilionKept(Route route, Keepout.Snapshot keep) {
+        BoundingBox box = Waysides.pavilionBox(route.pavilion.orElseThrow());
+        Rect area = new Rect(box.minX(), box.minZ(), box.maxX(), box.maxZ());
+        return keep.blocks(area) || route.soft(area);
+    }
+
+    private static void cell(WorldGenLevel level, Route route, Raster.Cell cell, Map<Long, Integer> grounds, int flags,
+                             Keepout.Snapshot keep, List<BoundingBox> structures) {
         int x = cell.x();
         int z = cell.z();
+        if (keep.blocks(x, z)) {
+            return;
+        }
         int original = ground(level, x, z);
+        if (Keepout.inStructure(structures, x, original, z)) {
+            return;
+        }
+        boolean soft = route.soft(x, z);
         int y = grounds.get(key(x, z));
         BlockState state = level.getBlockState(new BlockPos(x, original, z));
         if (!state.getFluidState().isEmpty() || state.is(BlockTags.ICE)) {
@@ -184,7 +216,7 @@ public final class Paver {
             boolean shallow = level.getBlockState(new BlockPos(x, original - 1, z)).getFluidState().isEmpty();
             boolean narrow = width == 0 ? shallow : width <= STEPPING;
             if (narrow && cell.center()) {
-                level.setBlock(new BlockPos(x, original, z), stone(x, z), flags);
+                level.setBlock(new BlockPos(x, original, z), soft ? Blocks.MOSSY_COBBLESTONE.defaultBlockState() : stone(x, z), flags);
             }
             return;
         }
@@ -195,8 +227,11 @@ public final class Paver {
             level.setBlock(new BlockPos(x, fill, z), Blocks.DIRT.defaultBlockState(), flags);
         }
         BlockPos at = new BlockPos(x, y, z);
-        level.setBlock(at, surface(level, route.kind, at), flags);
+        level.setBlock(at, surface(level, route.kind, at, soft), flags);
         clearAbove(level, at, flags);
+        if (soft) {
+            return;
+        }
         // 半砖：四邻里有路面高出一格的，这格上面补半砖。
         for (int[] side : SIDES) {
             Integer other = grounds.get(key(x + side[0], z + side[1]));
@@ -243,9 +278,22 @@ public final class Paver {
                 && state.getValue(SlabBlock.TYPE) == SlabType.BOTTOM;
     }
 
-    /** 路面材料：官道碎石掺砂土、少量圆石；小路是土径掺砂土。按坐标定，重铺不变。 */
-    private static BlockState surface(WorldGenLevel level, RoadKind kind, BlockPos at) {
+    /**
+     * 路面材料：官道碎石掺砂土、少量圆石；小路是土径掺砂土。按坐标定，重铺不变。
+     * 软地带里不用圆石和土径（剧情论剑观武台定址时把它们当成「有人盖过」）：官道换成苔石，小路换成砂土掺缠根泥土。
+     */
+    private static BlockState surface(WorldGenLevel level, RoadKind kind, BlockPos at, boolean soft) {
         int roll = hash(at.getX(), at.getZ()) % 100;
+        if (soft) {
+            if (kind == RoadKind.TRUNK) {
+                boolean solidBelow = level.getBlockState(at.below()).isSolid();
+                if (roll < 50) {
+                    return solidBelow ? Blocks.GRAVEL.defaultBlockState() : Blocks.MOSSY_COBBLESTONE.defaultBlockState();
+                }
+                return roll < 88 ? Blocks.COARSE_DIRT.defaultBlockState() : Blocks.MOSSY_COBBLESTONE.defaultBlockState();
+            }
+            return roll < 75 ? Blocks.COARSE_DIRT.defaultBlockState() : Blocks.ROOTED_DIRT.defaultBlockState();
+        }
         if (kind == RoadKind.TRUNK) {
             boolean solidBelow = level.getBlockState(at.below()).isSolid();
             if (roll < 50) {

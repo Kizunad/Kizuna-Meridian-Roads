@@ -5,7 +5,8 @@
   "environment": "*",
   "entrypoints": {
     "fabric-gametest": [
-      "dev.kizuna.meridian.roads.world.RoadsGameTest"
+      "dev.kizuna.meridian.roads.world.RoadsGameTest",
+      "dev.kizuna.meridian.roads.world.KeepoutGameTest"
     ]
   },
   "depends": {
