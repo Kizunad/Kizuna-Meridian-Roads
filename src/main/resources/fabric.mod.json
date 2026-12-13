@@ -8,7 +8,7 @@
     "sources": "https://github.com/Kizunad/Kizuna-Meridian-Roads",
     "issues": "https://github.com/Kizunad/Kizuna-Meridian-Roads/issues"
   },
-  "description": "Post roads between waystations and footpaths between villages and wuxia sites, planned off-thread and laid as chunks generate.\n驿站之间的官道、村子和江湖据点之间的小路：后台规划，跟着区块生成铺设，已生成的区块慢慢补铺。",
+  "description": "Post roads between waystations and footpaths between villages and wuxia sites, laid as the world generates and gradually added to areas generated earlier.\n在驿站之间修官道，在村子和江湖据点之间修小路；道路会随世界地形生成铺出，原本已生成的地方也会慢慢补上。",
   "icon": "assets/meridian_roads/icon.png",
   "authors": [
     "Kizunad"
