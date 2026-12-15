@@ -68,6 +68,15 @@ public final class Roads {
         pool.execute(Signage::get);
         // 路亭模板同理：第一次取要读文件、解析，规划线程上先取一遍，之后主线程取的是缓存。
         pool.execute(this::preloadKiosks);
+        // 登记过的镇：推算出落在哪，报给剧情（榜文上听说得到）。没有镇登记时是空操作。
+        Forecast.Sources sources = Forecast.Sources.of(level);
+        pool.execute(() -> {
+            try {
+                TownAnnounce.run(level, sources);
+            } catch (RuntimeException error) {
+                LOGGER.error("铺路：推算镇址出错", error);
+            }
+        });
     }
 
     private void preloadKiosks() {
@@ -193,6 +202,11 @@ public final class Roads {
         }
         List<Rect> sites = jianghuObstacles();
         regionJobs.put(key, CompletableFuture.supplyAsync(() -> planner.region(regionX, regionZ, sites), pool));
+    }
+
+    /** 测试用：这块区域有没有排着的规划（排上以后到下一刻收下之前都在）。 */
+    boolean planningRegion(int regionX, int regionZ) {
+        return regionJobs.containsKey(Forecast.region(regionX, regionZ));
     }
 
     private List<Rect> jianghuObstacles() {

@@ -1,0 +1,12 @@
+{
+  "structures": [
+    {
+      "structure": "meridian_roads_gametest:test_town",
+      "weight": 1
+    }
+  ],
+  "placement": {
+    "type": "meridian_wild_houses:sites",
+    "sites": "meridian_roads_gametest:test_town"
+  }
+}

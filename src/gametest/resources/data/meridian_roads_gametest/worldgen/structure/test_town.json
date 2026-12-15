@@ -1,0 +1,33 @@
+{
+  "type": "meridian_roads_gametest:test_town",
+  "biomes": "#minecraft:is_overworld",
+  "step": "surface_structures",
+  "spawn_overrides": {},
+  "terrain_adaptation": "none",
+  "houses": [
+    {
+      "id": "shop_small",
+      "template": "meridian_roads_gametest:town_shell/shop_small"
+    },
+    {
+      "id": "shop_large",
+      "template": "meridian_roads_gametest:town_shell/shop_large"
+    },
+    {
+      "id": "home_small",
+      "template": "meridian_roads_gametest:town_shell/home_small"
+    },
+    {
+      "id": "home_large",
+      "template": "meridian_roads_gametest:town_shell/home_large"
+    },
+    {
+      "id": "inn",
+      "template": "meridian_roads_gametest:town_shell/inn"
+    },
+    {
+      "id": "board_post",
+      "template": "meridian_roads_gametest:town_shell/board_post"
+    }
+  ]
+}

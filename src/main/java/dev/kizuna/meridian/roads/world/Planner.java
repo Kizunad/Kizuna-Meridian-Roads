@@ -108,7 +108,7 @@ final class Planner {
 
     /** 一块区域里推算出的驿站。 */
     List<Settlement> posts(int regionX, int regionZ) {
-        return forecast(postForecasts, regionX, regionZ, Forecast.POST_SETS, "驿站");
+        return forecast(postForecasts, regionX, regionZ, Forecast.hubSets(), "驿站");
     }
 
     /** 一块区域里推算出的全部聚落。 */
@@ -222,7 +222,7 @@ final class Planner {
             }
             for (int dx = -postReach; dx <= postReach; dx++) {
                 for (int dz = -postReach; dz <= postReach; dz++) {
-                    jobs.add(forecastLater(postForecasts, regionX + dx, regionZ + dz, Forecast.POST_SETS, "驿站", workers));
+                    jobs.add(forecastLater(postForecasts, regionX + dx, regionZ + dz, Forecast.hubSets(), "驿站", workers));
                 }
             }
             CompletableFuture.allOf(jobs.toArray(CompletableFuture[]::new)).join();
@@ -285,7 +285,7 @@ final class Planner {
         List<Planned> planned = new ArrayList<>();
 
         // 官道：五乘五区域里的驿站做相对邻域图（见证点在 1500 格内，四邻以内的边都看得全）。
-        List<Settlement> posts = near.stream().filter(s -> s.kind() == Settlement.Kind.POST).toList();
+        List<Settlement> posts = near.stream().filter(s -> s.kind().hub()).toList();
         // 各条官道互不相干，分到几个线程上同时寻路；小路要看官道，等官道全好了再一起寻。结果按原顺序收，和串行一样。
         List<Settlement> trunkOwners = new ArrayList<>();
         List<Supplier<Route>> trunkJobs = new ArrayList<>();
@@ -326,7 +326,7 @@ final class Planner {
     private Route path(Settlement village, List<Settlement> near, List<Route> trunks, List<Rect> obstacles) {
         List<Target> targets = new ArrayList<>();
         for (Settlement other : near) {
-            if (other == village || !(other.kind().village() || other.kind() == Settlement.Kind.POST)) {
+            if (other == village || !(other.kind().village() || other.kind().hub())) {
                 continue;
             }
             double distance = village.distance(other.x(), other.z());
@@ -576,7 +576,7 @@ final class Planner {
     }
 
     private static boolean horseNear(Settlement settlement) {
-        return settlement != null && (settlement.kind() == Settlement.Kind.HAMLET || settlement.kind() == Settlement.Kind.POST);
+        return settlement != null && (settlement.kind() == Settlement.Kind.HAMLET || settlement.kind().hub());
     }
 
     private Optional<Route.Pavilion> pavilionAt(GeneratorTerrain terrain, RoadKind kind, Waysides.Kiosk kiosk,

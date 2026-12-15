@@ -6,10 +6,17 @@
   "entrypoints": {
     "fabric-gametest": [
       "dev.kizuna.meridian.roads.world.RoadsGameTest",
-      "dev.kizuna.meridian.roads.world.KeepoutGameTest"
+      "dev.kizuna.meridian.roads.world.KeepoutGameTest",
+      "dev.kizuna.meridian.roads.world.TownGameTest",
+      "dev.kizuna.meridian.roads.world.LegacyGameTest"
+    ],
+    "main": [
+      "dev.kizuna.meridian.roads.town.TestTownSetup"
     ]
   },
   "depends": {
-    "meridian_roads": "*"
+    "meridian_roads": "*",
+    "meridian_wild_houses": "*",
+    "meridian_story": "*"
   }
 }

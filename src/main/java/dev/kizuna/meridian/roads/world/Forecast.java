@@ -1,10 +1,12 @@
 package dev.kizuna.meridian.roads.world;
 
+import dev.kizuna.meridian.roads.api.RoadTowns;
 import dev.kizuna.meridian.roads.plan.Rect;
+import dev.kizuna.meridian.wildhouses.api.SettlementSource;
+import dev.kizuna.meridian.wildhouses.api.SitePlacement;
 import dev.kizuna.meridian.wildhouses.api.WildHouse;
 import dev.kizuna.meridian.wildhouses.api.WildSettlement;
 import dev.kizuna.meridian.wildhouses.api.WildSettlements;
-import dev.kizuna.meridian.wildhouses.world.WildStructure;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -79,10 +81,21 @@ public final class Forecast {
     /** 驿站（官道的两头）。 */
     static final List<ResourceKey<StructureSet>> POST_SETS = List.of(POSTS);
 
+    /** 官道端点：驿站，加上别的仓登记的镇。 */
+    static List<ResourceKey<StructureSet>> hubSets() {
+        List<RoadTowns.Town> towns = RoadTowns.all();
+        if (towns.isEmpty()) {
+            return POST_SETS;
+        }
+        List<ResourceKey<StructureSet>> sets = new ArrayList<>(POST_SETS);
+        towns.forEach(town -> sets.add(town.set()));
+        return List.copyOf(sets);
+    }
+
     /** 区域 (regionX, regionZ) 里起点区块落在里头的聚落。 */
     public static List<Settlement> region(Sources sources, int regionX, int regionZ) {
         List<Settlement> found = new ArrayList<>(region(sources, regionX, regionZ, VILLAGE_SETS));
-        found.addAll(region(sources, regionX, regionZ, POST_SETS));
+        found.addAll(region(sources, regionX, regionZ, hubSets()));
         return found;
     }
 
@@ -97,11 +110,23 @@ public final class Forecast {
     }
 
     private static void scan(Sources sources, Holder<StructureSet> set, int regionX, int regionZ, List<Settlement> found) {
+        int fromX = regionX * REGION_CHUNKS;
+        int fromZ = regionZ * REGION_CHUNKS;
+        if (set.value().placement() instanceof SitePlacement sites) {
+            // 定点散布（镇）：能落的点由种子和存档的镇址账定（老存档作废的去掉、全作废时是外圈），一个个看落没落在本区域。
+            for (ChunkPos chunk : sites.open(sources.structures().getLevelSeed())) {
+                boolean inside = chunk.x() >= fromX && chunk.x() < fromX + REGION_CHUNKS
+                        && chunk.z() >= fromZ && chunk.z() < fromZ + REGION_CHUNKS;
+                if (inside && sites.isStructureChunk(sources.structures(), chunk.x(), chunk.z())) {
+                    start(sources, set.value(), chunk).flatMap(start -> describe(start, chunk, new int[] {chunk.x(), chunk.z()},
+                            sources.seed())).ifPresent(found::add);
+                }
+            }
+            return;
+        }
         if (!(set.value().placement() instanceof RandomSpreadStructurePlacement spread)) {
             return;
         }
-        int fromX = regionX * REGION_CHUNKS;
-        int fromZ = regionZ * REGION_CHUNKS;
         int spacing = spread.spacing();
         for (int cellX = Math.floorDiv(fromX, spacing); cellX <= Math.floorDiv(fromX + REGION_CHUNKS - 1, spacing); cellX++) {
             for (int cellZ = Math.floorDiv(fromZ, spacing); cellZ <= Math.floorDiv(fromZ + REGION_CHUNKS - 1, spacing); cellZ++) {
@@ -184,7 +209,7 @@ public final class Forecast {
     private static Optional<Settlement> describe(StructureStart start, ChunkPos chunk, int[] cell, long seed) {
         var structure = start.getStructure();
         List<StructurePiece> pieces = start.getPieces();
-        if (structure instanceof WildStructure wild) {
+        if (structure instanceof SettlementSource wild) {
             return wild.describe(pieces).map(settlement -> wildSettlement(settlement, chunk, cell, seed));
         }
         // 原版村庄：街道块是路接进来的地方，其余块是房子、灯柱、田，路不穿。
@@ -209,6 +234,10 @@ public final class Forecast {
         int x = settlement.center().getX();
         int z = settlement.center().getZ();
         Rect bounds = rect(settlement.bounds());
+        Optional<RoadTowns.Town> town = RoadTowns.all().stream().filter(t -> t.kind().equals(settlement.kind())).findFirst();
+        if (town.isPresent()) {
+            return town(settlement, town.get(), chunk, bounds);
+        }
         if (settlement.kind().equals(WildSettlements.YINMA_POST)) {
             return new Settlement("post@" + chunk.x() + "," + chunk.z(), Settlement.Kind.POST,
                     Signage.name(Settlement.Kind.POST, cell[0], cell[1], seed), x, z, bounds,
@@ -218,6 +247,24 @@ public final class Forecast {
         return new Settlement("hamlet@" + chunk.x() + "," + chunk.z(), Settlement.Kind.HAMLET,
                 Signage.name(Settlement.Kind.HAMLET, cell[0], cell[1], seed), x, z, bounds,
                 houses, List.of(Rect.around(x, z, THRESHING_FLOOR)));
+    }
+
+    /**
+     * 镇：整片占地都挡着（镇里的街是镇自己的，路网不进城），路接到各城门外。没写城门的镇按占地四边正中各开一个。
+     */
+    static Settlement town(WildSettlement settlement, RoadTowns.Town town, ChunkPos chunk, Rect bounds) {
+        List<Rect> gates = new ArrayList<>();
+        settlement.gates().forEach(gate -> gates.add(Rect.around(gate.getX(), gate.getZ(), 1)));
+        if (gates.isEmpty()) {
+            int cx = bounds.centerX();
+            int cz = bounds.centerZ();
+            gates.add(Rect.around(cx, bounds.minZ() - POST_MOUTH, 1));
+            gates.add(Rect.around(cx, bounds.maxZ() + POST_MOUTH, 1));
+            gates.add(Rect.around(bounds.minX() - POST_MOUTH, cz, 1));
+            gates.add(Rect.around(bounds.maxX() + POST_MOUTH, cz, 1));
+        }
+        return new Settlement("town@" + chunk.x() + "," + chunk.z(), Settlement.Kind.TOWN, town.name(),
+                settlement.center().getX(), settlement.center().getZ(), bounds, List.of(bounds), gates);
     }
 
     /**

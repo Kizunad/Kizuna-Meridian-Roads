@@ -24,6 +24,8 @@ dependencies {
     compileOnly files(kizunaWorkspace.artifact('wild-houses', '', false))
     compileOnly files(kizunaWorkspace.artifact('story', 'fabric', false))
     testImplementation libs.junit4
+    // 单测里直接造野外房屋的聚落记录（TownForecastTest）。
+    testImplementation files(kizunaWorkspace.artifact('wild-houses', '', false))
 }
 
 tasks.withType(JavaCompile).configureEach {
