@@ -347,4 +347,117 @@ public final class RoadsGameTest {
         int z = (origin.getZ() + REMOTE) >> 4 << 4;
         return new BlockPos(x, origin.getY(), z);
     }
+
+    /**
+     * 由近及远（orch 12-16）：玩家在甲地、甲地正中那块还在算时走到乙地，算完下一块是乙地的，甲地剩下 8 块不再排；
+     * 乙地 9 块算完后玩家回到甲地，甲地剩下的照样排上、算完，路照样补铺。区域规划用替身（真算一块要几分钟），
+     * 替身照样在规划线程上跑、经同一套排程和收结果。
+     */
+    @GameTest(maxTicks = PLAN_TICKS)
+    public void regionsLeftBehindArePlannedAndPavedOnReturn(GameTestHelper test) {
+        ServerLevel level = test.getLevel();
+        Roads roads = Roads.current();
+        test.assertTrue(roads != null, "铺路没开");
+        int a = 1500 + (int) Math.floorMod(System.nanoTime(), 40L) * 30;
+        int b = a + 10;
+        java.util.concurrent.CountDownLatch hold = new java.util.concurrent.CountDownLatch(1);
+        List<Long> order = java.util.Collections.synchronizedList(new ArrayList<>());
+        Map<Long, Route> routes = new java.util.HashMap<>();
+        List<long[]> ringA = new ArrayList<>();
+        List<long[]> ringB = new ArrayList<>();
+        for (int[] center : new int[][] {{a, a}, {b, a}}) {
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    int x = center[0] + dx;
+                    int z = center[1] + dz;
+                    long key = Forecast.region(x, z);
+                    (center[0] == a ? ringA : ringB).add(new long[] {x, z});
+                    int bx = x * Forecast.REGION + 1000;
+                    int bz = z * Forecast.REGION + 1000;
+                    Route route = Route.planned("test:planorder_" + x + "_" + z, RoadKind.TRUNK, "甲", "乙",
+                            List.of(new int[] {bx, bz}, new int[] {bx + 40, bz}), Optional.empty(), new int[0]);
+                    routes.put(key, route);
+                    boolean first = x == a && z == a;
+                    roads.testRegions.put(key, () -> {
+                        order.add(key);
+                        if (first) {
+                            try {
+                                hold.await();
+                            } catch (InterruptedException error) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        return new Planner.Result(key, List.of(new Planner.Planned(Optional.of(new long[] {x, z}), route)), 0);
+                    });
+                }
+            }
+        }
+        long started = System.nanoTime();
+        int[] atA = {a * Forecast.REGION + Forecast.REGION / 2, a * Forecast.REGION + Forecast.REGION / 2};
+        int[] atB = {b * Forecast.REGION + Forecast.REGION / 2, a * Forecast.REGION + Forecast.REGION / 2};
+        java.util.function.Predicate<List<long[]>> allPlanned = ring -> ring.stream()
+                .allMatch(r -> RoadData.region(level, (int) r[0], (int) r[1]).planned());
+        long[] paveChunk = new long[1];
+        Runnable cleanup = () -> {
+            hold.countDown();
+            roads.testViewers.clear();
+            ringA.forEach(r -> roads.testRegions.remove(Forecast.region((int) r[0], (int) r[1])));
+            ringB.forEach(r -> roads.testRegions.remove(Forecast.region((int) r[0], (int) r[1])));
+            if (paveChunk[0] != 0) {
+                level.setChunkForced(Raster.chunkX(paveChunk[0]), Raster.chunkZ(paveChunk[0]), false);
+            }
+        };
+        java.util.function.BooleanSupplier late = () -> System.nanoTime() - started > PLAN_WALL_NANOS;
+        roads.testViewers.add(atA);
+        test.startSequence()
+                // 一、站甲地：甲地正中那块交给后台（它卡在替身里，规划线程算着）。前面有真活（江湖官道）就等它算完。
+                .thenWaitUntil(() -> test.assertTrue(order.contains(Forecast.region(a, a)) || late.getAsBoolean(), "甲地正中还没排上"))
+                .thenExecute(() -> {
+                    if (!order.contains(Forecast.region(a, a))) {
+                        cleanup.run();
+                        test.fail("甲地正中 " + PLAN_WALL_NANOS / 60_000_000_000L + " 分钟没排上");
+                    }
+                    test.assertTrue(order.size() == 1, "甲地正中算着时又交了别的：" + order.size());
+                    // 二、走到乙地，再放甲地正中算完。
+                    roads.testViewers.clear();
+                    roads.testViewers.add(atB);
+                    hold.countDown();
+                })
+                .thenWaitUntil(() -> test.assertTrue(allPlanned.test(ringB) || late.getAsBoolean(), "乙地九块还没算完"))
+                .thenExecute(() -> {
+                    if (!allPlanned.test(ringB)) {
+                        cleanup.run();
+                        test.fail("乙地九块没算完");
+                    }
+                    List<Long> after = List.copyOf(order.subList(1, order.size()));
+                    test.assertTrue(after.size() == 9, "离开甲地后交了 " + after.size() + " 块（该是乙地 9 块）");
+                    test.assertTrue(after.getFirst() == Forecast.region(b, a), "走到乙地后先算的不是乙地正中");
+                    long leftBehind = ringA.stream().filter(r -> RoadData.region(level, (int) r[0], (int) r[1]).planned()).count();
+                    test.assertTrue(leftBehind == 1, "人在乙地时甲地算了 " + leftBehind + " 块（只该有先前在算的正中那块）");
+                    // 三、回到甲地。
+                    roads.testViewers.clear();
+                    roads.testViewers.add(atA);
+                })
+                .thenWaitUntil(() -> test.assertTrue(allPlanned.test(ringA) || late.getAsBoolean(), "回到甲地，甲地还没算完"))
+                .thenExecute(() -> {
+                    if (!allPlanned.test(ringA)) {
+                        cleanup.run();
+                        test.fail("回到甲地后甲地九块没算完");
+                    }
+                    // 四、甲地东边那块（先前被跳过的）的路：载入它起头的区块，等补铺。
+                    Route route = routes.get(Forecast.region(a + 1, a));
+                    test.assertTrue(roads.routes().contains(route), "先前被跳过的那块的路没收进路网");
+                    int[] start = route.points().getFirst();
+                    paveChunk[0] = Raster.chunk(start[0] >> 4, start[1] >> 4);
+                    level.setChunkForced(start[0] >> 4, start[1] >> 4, true);
+                })
+                .thenWaitUntil(() -> test.assertTrue(routes.get(Forecast.region(a + 1, a)).paved.contains(paveChunk[0]) || late.getAsBoolean(),
+                        "先前被跳过的那块的路还没补铺"))
+                .thenExecute(() -> {
+                    boolean paved = routes.get(Forecast.region(a + 1, a)).paved.contains(paveChunk[0]);
+                    cleanup.run();
+                    test.assertTrue(paved, "先前被跳过的那块的路没补铺");
+                })
+                .thenSucceed();
+    }
 }

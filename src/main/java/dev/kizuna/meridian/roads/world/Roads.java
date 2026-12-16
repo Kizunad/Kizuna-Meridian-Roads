@@ -49,6 +49,12 @@ public final class Roads {
     private final Map<Long, CompletableFuture<Planner.Result>> regionJobs = new HashMap<>();
     private final Map<Long, Integer> retryAt = new HashMap<>();
     private CompletableFuture<List<Planner.Planned>> jianghuJob;
+    /** 上次排程时玩家四周还没交给后台的区域块数。 */
+    private int waiting;
+    /** 测试用：当作在线玩家站的位置（方块坐标 {x, z}），和真玩家一起参加排程。 */
+    final List<int[]> testViewers = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** 测试用：这些区域不真算，交给给定的替身（还是在规划线程上跑）。 */
+    final Map<Long, java.util.function.Supplier<Planner.Result>> testRegions = new java.util.concurrent.ConcurrentHashMap<>();
     private int ticks;
     /** 铺路不碰的剧情占地和起点村钟旁，主线程每刻抄一份，世界生成线程只读。 */
     private volatile Keepout.Snapshot keepout = Keepout.Snapshot.EMPTY;
@@ -160,13 +166,22 @@ public final class Roads {
         return backfill.pending();
     }
 
+    /** 后台在算的加上玩家四周还没轮到的区域（一次只交一块，没轮到的也算在等）；江湖据点的路没算完也算一份。 */
     public int runningJobs() {
-        return (int) regionJobs.values().stream().filter(job -> !job.isDone()).count() + (jianghuJob != null && !jianghuJob.isDone() ? 1 : 0);
+        boolean jianghuDue = jianghuJob == null && !RoadData.jianghu(level).planned() && JianghuSites.of(level).isPresent();
+        return (int) regionJobs.values().stream().filter(job -> !job.isDone()).count() + (jianghuJob != null && !jianghuJob.isDone() ? 1 : 0)
+                + (planning ? waiting + (jianghuDue ? 1 : 0) : 0);
     }
 
-    /** 玩家附近的区域：收进索引，没规划过的排进后台规划（由近及远）。 */
+    /**
+     * 玩家附近的区域：收进索引；没规划过的由近及远一块一块交给后台。
+     * 后台只有一条线程，一次只交一块：每块算完再按玩家当下的位置挑离谁最近的下一块。
+     * 一次全排上的话是先进先出，玩家走远（传送、骑马）以后新地方的路要排在旧地方后面干等。
+     * 玩家已离开的区域不再排；江湖据点之间的路在玩家四周的区域都排完以后再算。
+     */
     private void schedule() {
         indexData(RoadData.JIANGHU, RoadData.jianghu(level));
+        List<int[]> players = new ArrayList<>();
         for (ServerPlayer player : level.players()) {
             int regionX = Forecast.regionOf(player.getBlockX());
             int regionZ = Forecast.regionOf(player.getBlockZ());
@@ -175,16 +190,22 @@ public final class Roads {
                     indexRegion(regionX + dx, regionZ + dz);
                 }
             }
-            List<int[]> wanted = new ArrayList<>();
-            for (int dx = -PLAN_REACH; dx <= PLAN_REACH; dx++) {
-                for (int dz = -PLAN_REACH; dz <= PLAN_REACH; dz++) {
-                    wanted.add(new int[] {regionX + dx, regionZ + dz});
-                }
-            }
-            wanted.sort(Comparator.comparingInt(r -> Math.abs(r[0] - regionX) + Math.abs(r[1] - regionZ)));
-            for (int[] region : wanted) {
-                planRegion(region[0], region[1]);
-            }
+            players.add(new int[] {regionX, regionZ});
+        }
+        for (int[] viewer : testViewers) {
+            players.add(new int[] {Forecast.regionOf(viewer[0]), Forecast.regionOf(viewer[1])});
+        }
+        PlanOrder order = PlanOrder.of(players, PLAN_REACH, this::wants);
+        waiting = order.regions().size();
+        boolean busy = regionJobs.values().stream().anyMatch(job -> !job.isDone()) || jianghuJob != null && !jianghuJob.isDone();
+        if (busy) {
+            return;
+        }
+        if (!order.isEmpty()) {
+            int[] next = order.next();
+            planRegion(next[0], next[1]);
+            waiting--;
+            return;
         }
         Optional<JianghuSites.Layout> layout = JianghuSites.of(level);
         if (layout.isPresent() && jianghuJob == null && !RoadData.jianghu(level).planned()) {
@@ -193,11 +214,21 @@ public final class Roads {
         }
     }
 
+    /** 这块区域还要不要排：没规划过、没在算、没在出错后的冷却里。 */
+    private boolean wants(int regionX, int regionZ) {
+        long key = Forecast.region(regionX, regionZ);
+        return !regionJobs.containsKey(key) && retryAt.getOrDefault(key, 0) <= ticks && !RoadData.region(level, regionX, regionZ).planned();
+    }
+
     /** 排一块区域的规划；已规划、在算、刚出错的跳过。 */
     public void planRegion(int regionX, int regionZ) {
         long key = Forecast.region(regionX, regionZ);
-        if (regionJobs.containsKey(key) || retryAt.getOrDefault(key, 0) > ticks
-                || RoadData.region(level, regionX, regionZ).planned()) {
+        if (!wants(regionX, regionZ)) {
+            return;
+        }
+        var stub = testRegions.get(key);
+        if (stub != null) {
+            regionJobs.put(key, CompletableFuture.supplyAsync(stub, pool));
             return;
         }
         List<Rect> sites = jianghuObstacles();
