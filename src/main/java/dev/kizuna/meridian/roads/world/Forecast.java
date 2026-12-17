@@ -249,12 +249,19 @@ public final class Forecast {
                 houses, List.of(Rect.around(x, z, THRESHING_FLOOR)));
     }
 
+    /** 城门外引道多长：路先找到城门外这么远的一点，再笔直接进城门正中（orch 12-16：路头接门洞正中，和门内大街对齐）。 */
+    static final int GATE_LEAD = 8;
+
     /**
      * 镇：整片占地都挡着（镇里的街是镇自己的，路网不进城），路接到各城门外。没写城门的镇按占地四边正中各开一个。
+     * 路口是城门往外 {@link #GATE_LEAD} 格那一点（规划完由 {@link #gateOf} 补上最后笔直的一段）。
      */
     static Settlement town(WildSettlement settlement, RoadTowns.Town town, ChunkPos chunk, Rect bounds) {
         List<Rect> gates = new ArrayList<>();
-        settlement.gates().forEach(gate -> gates.add(Rect.around(gate.getX(), gate.getZ(), 1)));
+        settlement.gates().forEach(gate -> {
+            int[] lead = lead(bounds, gate.getX(), gate.getZ());
+            gates.add(Rect.around(lead[0], lead[1], 1));
+        });
         if (gates.isEmpty()) {
             int cx = bounds.centerX();
             int cz = bounds.centerZ();
@@ -265,6 +272,29 @@ public final class Forecast {
         }
         return new Settlement("town@" + chunk.x() + "," + chunk.z(), Settlement.Kind.TOWN, town.name(),
                 settlement.center().getX(), settlement.center().getZ(), bounds, List.of(bounds), gates);
+    }
+
+    /** 城门 (x, z) 在镇界哪一边，就往那边外推 {@link #GATE_LEAD} 格。 */
+    static int[] lead(Rect bounds, int x, int z) {
+        int[] out = outward(bounds, x, z);
+        return new int[] {x + out[0] * GATE_LEAD, z + out[1] * GATE_LEAD};
+    }
+
+    /** 镇的路口（{@link #town} 给的）往回 {@link #GATE_LEAD} 格就是城门正中。 */
+    static int[] gateOf(Rect bounds, Rect door) {
+        int[] out = outward(bounds, door.centerX(), door.centerZ());
+        return new int[] {door.centerX() - out[0] * GATE_LEAD, door.centerZ() - out[1] * GATE_LEAD};
+    }
+
+    /** 镇界外一点朝外的方向（北南西东）。 */
+    private static int[] outward(Rect bounds, int x, int z) {
+        if (z < bounds.minZ()) {
+            return new int[] {0, -1};
+        }
+        if (z > bounds.maxZ()) {
+            return new int[] {0, 1};
+        }
+        return x < bounds.minX() ? new int[] {-1, 0} : new int[] {1, 0};
     }
 
     /**

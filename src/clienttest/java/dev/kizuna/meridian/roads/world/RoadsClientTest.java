@@ -114,6 +114,20 @@ public final class RoadsClientTest implements FabricClientGameTest {
             });
             BlockPos spawn = host.computeOnServer(server -> server.overworld().getRespawnData().globalPos().pos());
             report.append("出生点 ").append(spawn.toShortString()).append('\n');
+            if (ROUND.startsWith("townapproach")) {
+                // 开路、不开路走近原型镇的刻耗时对照，见 TownWalk.approach。
+                report.append(TownWalk.approach(context, world, SEED, DISABLED));
+                write("roads-client-" + ROUND + ".txt", report.toString());
+                write("roads-client-results.txt", "success=true\n" + report);
+                return;
+            }
+            if (ROUND.startsWith("townwalk") || ROUND.startsWith("townground")) {
+                // 空壳镇走查（townground 只看场地不走）：要 -ProadsTownWalk 把 gametest 的原型镇装进来，见 TownWalk。
+                report.append(TownWalk.run(context, world, SEED, ROUND.startsWith("townwalk"), "roads-client-" + ROUND + ".txt"));
+                write("roads-client-" + ROUND + ".txt", report.toString());
+                write("roads-client-results.txt", "success=true\n" + report);
+                return;
+            }
             if (ROUND.startsWith("keepout")) {
                 report.append(waitPlanning(context, world, "出生点"));
                 report.append(keepoutShots(context, world));
@@ -239,7 +253,7 @@ public final class RoadsClientTest implements FabricClientGameTest {
         return text.toString();
     }
 
-    private static String waitPlanning(ClientGameTestContext context, TestSingleplayerContext world, String where) {
+    static String waitPlanning(ClientGameTestContext context, TestSingleplayerContext world, String where) {
         var host = world.getServer();
         int chunksBefore = host.computeOnServer(server -> server.overworld().getChunkSource().getLoadedChunksCount());
         startRecording();
@@ -663,7 +677,7 @@ public final class RoadsClientTest implements FabricClientGameTest {
         return Optional.ofNullable(best);
     }
 
-    private static void shoot(ClientGameTestContext context, TestSingleplayerContext world, String name, BlockPos eye,
+    static void shoot(ClientGameTestContext context, TestSingleplayerContext world, String name, BlockPos eye,
                               BlockPos subject, int pitch) {
         double dx = subject.getX() - eye.getX();
         double dz = subject.getZ() - eye.getZ();
@@ -681,7 +695,7 @@ public final class RoadsClientTest implements FabricClientGameTest {
     }
 
     /** 截图前等区块渲完。软件渲染、机器忙时很慢，等到 {@link #RENDER_TIMEOUT} 刻还没渲完就照拍，日志里记一笔，图由人看。 */
-    private static void waitRender(TestSingleplayerContext world) {
+    static void waitRender(TestSingleplayerContext world) {
         try {
             world.getConnection().waitForChunksRender(RENDER_TIMEOUT);
         } catch (AssertionError error) {
@@ -717,14 +731,14 @@ public final class RoadsClientTest implements FabricClientGameTest {
         });
     }
 
-    private static void startRecording() {
+    static void startRecording() {
         synchronized (TICKS) {
             TICKS.clear();
         }
         RECORDING.set(true);
     }
 
-    private static List<Long> stopRecording() {
+    static List<Long> stopRecording() {
         RECORDING.set(false);
         synchronized (TICKS) {
             return new ArrayList<>(TICKS);

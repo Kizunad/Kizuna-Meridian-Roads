@@ -8,6 +8,8 @@ import dev.kizuna.meridian.story.api.JianghuSites;
 import dev.kizuna.meridian.wildhouses.api.WildHouse;
 import dev.kizuna.meridian.wildhouses.api.WildSettlement;
 import dev.kizuna.meridian.wildhouses.api.WildSettlements;
+import dev.kizuna.meridian.wildhouses.api.WildWorldgen;
+import dev.kizuna.meridian.roads.town.TownTerrace;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -74,7 +76,7 @@ public final class TownGameTest {
                 "小镇超出了起点 ±8 区块：" + all);
         for (int cx = all.minX() >> 4; cx <= all.maxX() >> 4; cx++) {
             for (int cz = all.minZ() >> 4; cz <= all.maxZ() >> 4; cz++) {
-                BoundingBox column = new BoundingBox(cx * 16, level.getMinY(), cz * 16, cx * 16 + 15, level.getMaxY(), cz * 16 + 15);
+                BoundingBox column = new BoundingBox(cx * 16, level.getMinY() + 1, cz * 16, cx * 16 + 15, level.getMaxY(), cz * 16 + 15);
                 start.placeInChunk(level, level.structureManager(), level.getChunkSource().getGenerator(),
                         RandomSource.create(LAYOUT_SEED), column, new ChunkPos(cx, cz));
             }
@@ -102,7 +104,7 @@ public final class TownGameTest {
                 .thenExecute(() -> {
                     WildSettlement settlement = WildSettlements.byId(level, id).orElseThrow();
                     List<String> problems = new ArrayList<>();
-                    check(level, settlement, pieces.size() - 1, problems);
+                    check(level, settlement, (int) pieces.stream().filter(WildWorldgen::isHouse).count(), problems);
                     LOGGER.info("原型镇：{} 间空壳屋，锚点 {} 个，城门 {}", settlement.houses().size(),
                             settlement.houses().stream().mapToInt(house -> house.anchors().size()).sum(), settlement.gates());
                     if (!problems.isEmpty()) {
@@ -110,6 +112,198 @@ public final class TownGameTest {
                     }
                 })
                 .thenSucceed();
+    }
+
+    /** 分台落镇的地方：和上面那座隔开（镇加外圈 240 格）。 */
+    private static final int TERRACED = FAR + 1024;
+
+    /**
+     * 分台落镇（orch 12-16）：按真地形分 1–4 级台，每间屋垫在它那级台面上，地基不悬空、不埋地；大街相邻两格高差不过 1，
+     * 城门外平台和门内大街一样高；镇外一圈接坡，记下接不上的陡坎格数。
+     */
+    @GameTest(maxTicks = 2400)
+    public void terracedTownSitsEveryHouseOnItsTerrace(GameTestHelper test) {
+        ServerLevel level = test.getLevel();
+        TestTown town = (TestTown) level.registryAccess().lookupOrThrow(Registries.STRUCTURE).getValue(TestTown.KIND);
+        ChunkPos chunk = new ChunkPos(TERRACED >> 4, FAR >> 4);
+        TownLayout.Box area = TestTown.area(chunk);
+        int ring = TownTerrace.RING;
+        for (int cx = (area.x0() - ring >> 4) - 1; cx <= (area.x1() + ring >> 4) + 1; cx++) {
+            for (int cz = (area.z0() - ring >> 4) - 1; cz <= (area.z1() + ring >> 4) + 1; cz++) {
+                level.getChunk(cx, cz);
+            }
+        }
+        BlockPos origin = new BlockPos(area.x0(), 0, area.z0());
+        var generator = level.getChunkSource().getGenerator();
+        // GameTest 世界是超平坦，先在镇加外圈上堆一面东高西低、南北起伏的坡（起伏约 20 格），分台才有得分。
+        int base = level.getHeight(Heightmap.Types.WORLD_SURFACE, area.x0(), area.z0()) - 1;
+        int span = area.x1() - area.x0() + 2 * ring;
+        for (int x = area.x0() - ring - 4; x <= area.x1() + ring + 4; x++) {
+            for (int z = area.z0() - ring - 4; z <= area.z1() + ring + 4; z++) {
+                int top = base + slope(x - (area.x0() - ring), z - area.z0(), span);
+                for (int y = base + 1; y <= top; y++) {
+                    level.setBlock(new BlockPos(x, y, z), y == top ? Blocks.GRASS_BLOCK.defaultBlockState()
+                            : y > top - 3 ? Blocks.DIRT.defaultBlockState() : Blocks.STONE.defaultBlockState(), 2);
+                }
+            }
+        }
+        TownTerrace.Heights heights = (x, z) -> {
+            int y = level.getHeight(Heightmap.Types.WORLD_SURFACE, origin.getX() + x, origin.getZ() + z) - 1;
+            return new int[] {y, y};
+        };
+        var pieces = TestTown.assemble(level.getStructureManager(), town.shells(), LAYOUT_SEED, origin,
+                plan -> TownTerrace.plan(plan, heights), level.getMinY());
+        StructureStart start = new StructureStart(town, chunk, 0, new PiecesContainer(pieces));
+        BoundingBox all = start.getBoundingBox();
+        test.assertTrue(all.minX() >> 4 >= chunk.x() - TownLayout.REACH && all.maxX() >> 4 <= chunk.x() + TownLayout.REACH
+                && all.minZ() >> 4 >= chunk.z() - TownLayout.REACH && all.maxZ() >> 4 <= chunk.z() + TownLayout.REACH,
+                "镇加外圈超出了起点 ±8 区块：" + all);
+        for (int cx = all.minX() >> 4; cx <= all.maxX() >> 4; cx++) {
+            for (int cz = all.minZ() >> 4; cz <= all.maxZ() >> 4; cz++) {
+                // 和原版 ChunkGenerator.getWritableArea 一样从 minY+1 起：整地块包围盒压在 minY 时这里会和世界生成一样落不下来。
+                BoundingBox column = new BoundingBox(cx * 16, level.getMinY() + 1, cz * 16, cx * 16 + 15, level.getMaxY(), cz * 16 + 15);
+                start.placeInChunk(level, level.structureManager(), generator, RandomSource.create(LAYOUT_SEED), column, new ChunkPos(cx, cz));
+            }
+        }
+        TownTerrace.Ground ground = pieces.stream().filter(dev.kizuna.meridian.roads.town.TownGround.class::isInstance)
+                .map(dev.kizuna.meridian.roads.town.TownGround.class::cast).findFirst().orElseThrow().ground();
+        List<String> problems = new ArrayList<>();
+        int levels = ground.levels().length;
+        if (levels < 2 || levels > TownTerrace.MAX_LEVELS) {
+            problems.add("台面 " + levels + " 级");
+        }
+        // 地基：每间屋圆石轮廓下面不空，地面层上一格没有实心地形。
+        int floating = 0;
+        int buried = 0;
+        int houses = 0;
+        java.util.Map<Integer, Integer> perLevel = new java.util.TreeMap<>();
+        for (var piece : pieces) {
+            if (!WildWorldgen.isHouse(piece)) {
+                continue;
+            }
+            houses++;
+            BoundingBox box = piece.getBoundingBox();
+            int y = box.minY();
+            perLevel.merge(y, 1, Integer::sum);
+            int rx = box.getCenter().getX() - area.x0();
+            int rz = box.getCenter().getZ() - area.z0();
+            if (ground.at(rx, rz) != y) {
+                problems.add("屋 " + box + " 没垫在它那级台面 " + ground.at(rx, rz) + " 上");
+            }
+            for (int x = box.minX(); x <= box.maxX(); x++) {
+                for (int z = box.minZ(); z <= box.maxZ(); z++) {
+                    BlockPos at = new BlockPos(x, y, z);
+                    if (level.getBlockState(at).is(Blocks.COBBLESTONE)) {
+                        var below = level.getBlockState(at.below());
+                        if (below.isAir() || !below.getFluidState().isEmpty()) {
+                            floating++;
+                        }
+                    }
+                    var above = level.getBlockState(at.above());
+                    if (!above.isAir() && above.isSolidRender()) {
+                        buried++;
+                    }
+                }
+            }
+        }
+        if (floating > 0 || buried > 0) {
+            problems.add("地基悬空 " + floating + " 格、埋地 " + buried + " 格");
+        }
+        // 大街：相邻两格的地面高最多差 1；城门外平台和门内大街头一样高。
+        int side = ground.side();
+        int mid = side / 2;
+        int steep = 0;
+        for (int t = 1; t < side; t++) {
+            steep += Math.abs(surface(level, area.x0() + mid, area.z0() + t) - surface(level, area.x0() + mid, area.z0() + t - 1)) > 1 ? 1 : 0;
+            steep += Math.abs(surface(level, area.x0() + t, area.z0() + mid) - surface(level, area.x0() + t - 1, area.z0() + mid)) > 1 ? 1 : 0;
+        }
+        if (steep > 0) {
+            problems.add("大街上有 " + steep + " 处一步高过 1 格");
+        }
+        for (int k = 1; k <= TownTerrace.APRON; k++) {
+            int[][] spots = {{mid, -k, mid, 0}, {mid, side - 1 + k, mid, side - 1}, {-k, mid, 0, mid}, {side - 1 + k, mid, side - 1, mid}};
+            for (int[] spot : spots) {
+                int out = surface(level, area.x0() + spot[0], area.z0() + spot[1]);
+                int in = surface(level, area.x0() + spot[2], area.z0() + spot[3]);
+                if (out != in) {
+                    problems.add("城门外平台 " + (area.x0() + spot[0]) + "," + (area.z0() + spot[1]) + " 高 " + out + "，门内 " + in);
+                }
+            }
+        }
+        // 镇外接坡：镇边往外一格一格看，一步高过 1 的记为陡坎（原地形比坡还陡、超出 24 格的才会有）。
+        int cliffs = 0;
+        for (int t = -ring; t < side + ring; t++) {
+            for (int d = 0; d < ring; d++) {
+                int[][] pairs = {{t, -d, t, -d - 1}, {t, side - 1 + d, t, side + d}, {-d, t, -d - 1, t}, {side - 1 + d, t, side + d, t}};
+                for (int[] p : pairs) {
+                    int a = surface(level, area.x0() + p[0], area.z0() + p[1]);
+                    int b = surface(level, area.x0() + p[2], area.z0() + p[3]);
+                    cliffs += Math.abs(a - b) > 1 ? 1 : 0;
+                }
+            }
+        }
+        LOGGER.info("分台原型镇：{} 间，台面 {}（每级几间 {}），区高起伏 {}，落水取样 {}；悬空 {}、埋地 {}；大街陡步 {}；镇外接坡陡坎 {} 格",
+                houses, java.util.Arrays.toString(ground.levels()), perLevel, ground.relief(), ground.wet(), floating, buried, steep, cliffs);
+        if (!problems.isEmpty()) {
+            test.fail(String.join("；", problems.subList(0, Math.min(12, problems.size()))));
+        }
+        test.succeed();
+    }
+
+    /** 人工坡：往东抬 16 格，南北再按正弦起伏 ±4（总在超平坦地面之上）。 */
+    private static int slope(int east, int south, int span) {
+        int rise = Math.max(0, Math.min(span, east)) * 16 / span;
+        return 5 + rise + (int) Math.round(4 * Math.sin(south / 37.0));
+    }
+
+    /**
+     * 挑走查种子用（只有 -Proads.townScan=起-止 时才跑，平时直接过）：逐个种子推算原型镇落在哪个候选点、那块地的
+     * 区高起伏、落水取样、分几级台、镇心群系，每个种子一行日志「镇址摸底|…」。不建区块，后台线程算。
+     */
+    @GameTest(maxTicks = 20 * 60 * 30)
+    public void siteScanForPickingWalkSeeds(GameTestHelper test) {
+        String range = System.getProperty("meridian.roads.townScan");
+        if (range == null || range.isBlank()) {
+            test.succeed();
+            return;
+        }
+        ServerLevel level = test.getLevel();
+        TestTown town = (TestTown) level.registryAccess().lookupOrThrow(Registries.STRUCTURE).getValue(TestTown.KIND);
+        String[] ends = range.split("-");
+        long from = Long.parseLong(ends[0].strip());
+        long to = Long.parseLong(ends[ends.length - 1].strip());
+        List<String> lines = java.util.Collections.synchronizedList(new ArrayList<>());
+        CompletableFuture<Void> done = CompletableFuture.runAsync(() -> {
+            for (long seed = from; seed <= to; seed++) {
+                Forecast.Sources sources = RoadsGameTest.overworld(level, seed);
+                var chosen = TestTown.choose(TestTown.candidates(seed), sources.generator(), sources.heights(), sources.random(),
+                        Optional.empty());
+                if (chosen.isEmpty()) {
+                    lines.add("镇址摸底|" + seed + "|无");
+                    continue;
+                }
+                ChunkPos chunk = chosen.get().getKey();
+                TownLayout.Box area = TestTown.area(chunk);
+                BlockPos origin = new BlockPos(area.x0(), 0, area.z0());
+                var plan = TownLayout.plan(seed * 31 + chunk.pack(), TestTown.SIZE, TestTown.houses(level.getStructureManager(), town.shells()));
+                TownTerrace.Ground ground = TownTerrace.plan(plan, TestTown.heights(sources.generator(), sources.heights(), sources.random(), origin));
+                int qx = chunk.getMiddleBlockX() >> 2;
+                int qz = chunk.getMiddleBlockZ() >> 2;
+                String biome = sources.generator().getBiomeSource().getNoiseBiome(qx, chosen.get().getValue() >> 2, qz,
+                        sources.random().sampler()).unwrapKey().map(key -> key.identifier().getPath()).orElse("?");
+                String line = String.format(java.util.Locale.ROOT, "镇址摸底|%d|镇心 %d,%d|地面 %d|起伏 %d|落水 %d|台面 %s|群系 %s", seed,
+                        chunk.getMiddleBlockX(), chunk.getMiddleBlockZ(), chosen.get().getValue(), ground.relief(), ground.wet(),
+                        java.util.Arrays.toString(ground.levels()), biome);
+                lines.add(line);
+                LOGGER.info(line);
+            }
+        });
+        test.succeedWhen(() -> test.assertTrue(done.isDone(), "镇址摸底还在算：" + lines.size() + " 个种子"));
+    }
+
+    /** 一列地面（不算树叶、草花）的高。 */
+    private static int surface(ServerLevel level, int x, int z) {
+        return level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
     }
 
     private static void check(ServerLevel level, WildSettlement town, int expected, List<String> problems) {
@@ -252,9 +446,20 @@ public final class TownGameTest {
                 continue;
             }
             List<int[]> points = route.points();
-            for (int[] end : List.of(points.getFirst(), points.getLast())) {
-                if (town.doors().stream().anyMatch(door -> door.inflate(2).contains(end[0], end[1]))) {
+            for (boolean atEnd : new boolean[] {false, true}) {
+                int[] end = atEnd ? points.getLast() : points.getFirst();
+                int[] before = atEnd ? points.get(points.size() - 2) : points.get(1);
+                for (Rect door : town.doors()) {
+                    int[] gate = Forecast.gateOf(town.bounds(), door);
+                    if (end[0] != gate[0] || end[1] != gate[1]) {
+                        continue;
+                    }
                     reaching++;
+                    // 最后一段笔直对着城门：和城门同一条南北线或东西线，至少引道那么长。
+                    boolean straight = before[0] == gate[0] || before[1] == gate[1];
+                    if (!straight || Math.hypot(before[0] - gate[0], before[1] - gate[1]) < Forecast.GATE_LEAD) {
+                        problems.add(route.id + " 进城门的最后一段不直：" + before[0] + "," + before[1] + " → " + gate[0] + "," + gate[1]);
+                    }
                 }
             }
             for (List<Raster.Cell> cells : route.cells().values()) {

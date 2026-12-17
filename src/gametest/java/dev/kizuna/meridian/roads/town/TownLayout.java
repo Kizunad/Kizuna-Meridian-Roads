@@ -17,11 +17,11 @@ public final class TownLayout {
     public static final int SLICE = 15;
     /** 原版结构引用半径（区块）。 */
     public static final int REACH = 8;
-    static final int STREET = 5;
+    public static final int STREET = 5;
     static final int LANE = 3;
-    static final int MARGIN = 6;
+    public static final int MARGIN = 6;
     /** 城门在镇界外几格（路网接这里）。 */
-    static final int GATE_OUT = 2;
+    public static final int GATE_OUT = 2;
 
     public enum Size {
         // 边长是占位数，真数由用户定（方案问题 3，按推荐小镇不超过 200 格）。
@@ -60,7 +60,10 @@ public final class TownLayout {
     /** 城门：在镇界外 {@link #GATE_OUT} 格，正对十字大街。 */
     public record Gate(String side, int x, int z) { }
 
-    public record Plan(Size size, List<Box> streets, List<Lot> lots, List<Gate> gates) { }
+    /**
+     * @param rows 每一排屋占的格（含排后那条横巷），台地按排分区
+     */
+    public record Plan(Size size, List<Box> streets, List<Lot> lots, List<Gate> gates, List<Box> rows) { }
 
     /** 一片：片坐标、起点区块（相对镇西北角）、归它落的地和街。 */
     public record Slice(int sx, int sz, int startChunkX, int startChunkZ, List<Lot> lots, List<Box> streets) { }
@@ -87,6 +90,7 @@ public final class TownLayout {
                 {mid + STREET / 2 + 1, mid + STREET / 2 + 1, side - 1 - MARGIN, side - 1 - MARGIN}};
         int deepest = houses.stream().mapToInt(House::depth).max().orElseThrow();
         List<Lot> lots = new ArrayList<>();
+        List<Box> rows = new ArrayList<>();
         for (int[] q : quads) {
             int z = q[1];
             while (z + deepest + LANE <= q[3]) {
@@ -99,9 +103,10 @@ public final class TownLayout {
                     streets.add(new Box(q[0], z, q[2], z + LANE - 1));
                     z += LANE;
                 }
+                rows.add(new Box(row.x0(), row.z0(), row.x1(), z - 1));
             }
         }
-        return new Plan(size, List.copyOf(streets), List.copyOf(lots), gates);
+        return new Plan(size, List.copyOf(streets), List.copyOf(lots), gates, List.copyOf(rows));
     }
 
     /** 一排：从西往东摆，屋门朝南（turns 0）贴排的南沿，或朝北（turns 2）贴北沿。 */

@@ -298,9 +298,17 @@ final class Planner {
                         obstacles, List.of()));
             }
         }
-        List<Route> trunks = parallel(trunkJobs);
+        List<Route> trunks = new ArrayList<>(parallel(trunkJobs));
         for (int i = 0; i < trunks.size(); i++) {
             planned.add(new Planned(Optional.of(owner(trunkOwners.get(i))), trunks.get(i)));
+        }
+        // 镇一定要有官道：相对邻域图里没边（最近的驿站在 MAX_LINK 外）或者边都修不成（隔着河），就按远近另接。
+        for (Settlement town : near) {
+            if (town.kind() == Settlement.Kind.TOWN && within(town, regionX, regionZ, 0) && !linked(town, trunks)) {
+                Route route = townLink(town, posts, trunks, obstacles);
+                trunks.add(route);
+                planned.add(new Planned(Optional.of(owner(town)), route));
+            }
         }
 
         // 小路：本区域的每个村接最近的村、驿站或官道。
@@ -365,6 +373,73 @@ final class Planner {
                             RoadKind.PATH, first(village, target.settlement()), second(village, target.settlement()),
                             first(village, target.settlement()).doors(), second(village, target.settlement()).doors(),
                             obstacles, List.of());
+            if (!route.failed()) {
+                return route;
+            }
+            nearest = nearest == null ? route : nearest;
+        }
+        return nearest;
+    }
+
+    private static boolean linked(Settlement town, List<Route> trunks) {
+        String[] ends = {":" + town.id() + "|", "|" + town.id()};
+        return trunks.stream().anyMatch(route -> !route.failed()
+                && (route.id.contains(ends[0]) || route.id.endsWith(ends[1])));
+    }
+
+    /**
+     * 没接上官道的镇另接一条官道：别的驿站、镇按远近（不限 MAX_LINK），和已有官道上最近的一点，
+     * 最近的修不成就试下一处，最多 {@link #MAX_TARGETS} 处；都不成报最近那处的原因。
+     */
+    private Route townLink(Settlement town, List<Settlement> hubs, List<Route> trunks, List<Rect> obstacles) {
+        List<Target> targets = new ArrayList<>();
+        for (Settlement other : hubs) {
+            if (other != town) {
+                targets.add(new Target(town.distance(other.x(), other.z()), other, null));
+            }
+        }
+        Target trunkTarget = null;
+        for (Route trunk : trunks) {
+            if (trunk.failed()) {
+                continue;
+            }
+            List<int[]> points = trunk.points();
+            for (int i = 0; i < points.size(); i += TRUNK_TARGET_STEP) {
+                double distance = town.distance(points.get(i)[0], points.get(i)[1]);
+                if (trunkTarget == null || distance < trunkTarget.distance()) {
+                    trunkTarget = new Target(distance, null, points.get(i));
+                }
+            }
+        }
+        if (trunkTarget != null) {
+            targets.add(trunkTarget);
+        }
+        if (targets.isEmpty()) {
+            return Route.failed("trunk:" + town.id(), RoadKind.TRUNK, town.name(), "", town.center(), "推算范围里没有别的驿站、镇或官道");
+        }
+        targets.sort(Comparator.comparingDouble(Target::distance)
+                .thenComparing(target -> target.settlement() == null ? "~" : target.settlement().id()));
+        Route nearest = null;
+        for (Target target : targets.subList(0, Math.min(MAX_TARGETS, targets.size()))) {
+            Route route;
+            if (target.settlement() == null) {
+                List<Rect> goals = new ArrayList<>();
+                for (Route trunk : trunks) {
+                    for (int[] point : trunk.failed() ? List.<int[]>of() : trunk.points()) {
+                        if (Math.hypot(point[0] - target.point()[0], point[1] - target.point()[1]) <= TRUNK_CATCH) {
+                            goals.add(Rect.around(point[0], point[1], 1));
+                        }
+                    }
+                }
+                route = route("trunk:" + town.id() + "|trunk", RoadKind.TRUNK, town.name(), TRUNK_NAME, town.doors(), goals,
+                        obstacles, List.of(), town, null);
+            } else {
+                Settlement a = first(town, target.settlement());
+                Settlement b = second(town, target.settlement());
+                route = link("trunk:" + a.id() + "|" + b.id(), RoadKind.TRUNK, a, b, a.doors(), b.doors(), obstacles, List.of());
+            }
+            Roads.LOGGER.info("铺路规划：镇 {} 相对邻域图里没接上官道，另接 {}：{}", town.id(), route.id,
+                    route.failed() ? "没修成" : "修成");
             if (!route.failed()) {
                 return route;
             }
@@ -452,6 +527,7 @@ final class Planner {
             int[] anchor = a != null ? a.center() : new int[] {starts.getFirst().centerX(), starts.getFirst().centerZ()};
             return Route.failed(id, kind, from, to, anchor, found.reason());
         }
+        smooth = leadIn(smooth, a, b);
         int[] crossings = crossings(terrain, smooth);
         Optional<Route.Pavilion> pavilion = waypoints.isEmpty() ? pavilion(terrain, kind, smooth, obstacles, a, b) : Optional.empty();
         record(terrain);
@@ -469,6 +545,44 @@ final class Planner {
         planned.cells();
         planned.signs();
         return planned;
+    }
+
+    /**
+     * 镇的城门引道：寻路只找到城门外 {@link Forecast#GATE_LEAD} 格的路口，这里补上路口正中和城门正中两点，
+     * 最后一段笔直对着城门、和门内大街一条线。别的端点不动。
+     */
+    static List<int[]> leadIn(List<int[]> path, Settlement a, Settlement b) {
+        List<int[]> out = new ArrayList<>(path);
+        if (b != null && b.kind() == Settlement.Kind.TOWN) {
+            attach(out, b, false);
+        }
+        if (a != null && a.kind() == Settlement.Kind.TOWN) {
+            attach(out, a, true);
+        }
+        return out;
+    }
+
+    private static void attach(List<int[]> path, Settlement town, boolean atStart) {
+        int[] end = atStart ? path.getFirst() : path.getLast();
+        for (Rect door : town.doors()) {
+            if (!door.inflate(1).contains(end[0], end[1])) {
+                continue;
+            }
+            int[] lead = {door.centerX(), door.centerZ()};
+            int[] gate = Forecast.gateOf(town.bounds(), door);
+            List<int[]> tail = new ArrayList<>();
+            if (end[0] != lead[0] || end[1] != lead[1]) {
+                tail.add(lead);
+            }
+            tail.add(gate);
+            if (atStart) {
+                java.util.Collections.reverse(tail);
+                path.addAll(0, tail);
+            } else {
+                path.addAll(tail);
+            }
+            return;
+        }
     }
 
     /** 一次寻路（分几段过路亭）：折线，或失败原因；expanded 是几段合计展开的状态数。 */

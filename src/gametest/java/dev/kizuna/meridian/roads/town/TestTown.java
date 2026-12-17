@@ -11,6 +11,7 @@ import dev.kizuna.meridian.wildhouses.api.WildWorldgen;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.SplittableRandom;
 import net.minecraft.core.BlockPos;
@@ -63,6 +64,13 @@ public final class TestTown extends Structure implements SettlementSource {
     ).apply(instance, TestTown::new));
     static StructureType<TestTown> TYPE;
     static StructurePieceType MARK;
+    static StructurePieceType GROUND;
+    /**
+     * 对照开关（-Proads.townFlat=true）：照 12-16 以前的老做法落镇，全镇一个地面高、不整地，量「整地以前」的埋地悬空。
+     */
+    public static boolean flat() {
+        return Boolean.getBoolean("meridian.roads.townFlat");
+    }
 
     private final List<Shell> shells;
 
@@ -174,8 +182,39 @@ public final class TestTown extends Structure implements SettlementSource {
         BlockPos origin = new BlockPos(area.x0(), baseY, area.z0());
         BlockPos center = new BlockPos(here.getMiddleBlockX(), baseY, here.getMiddleBlockZ());
         long seed = layoutSeed(context.seed(), here);
-        return Optional.of(new GenerationStub(center, builder -> assemble(context.structureTemplateManager(), shells, seed, origin)
-                .forEach(builder::addPiece)));
+        ChunkGenerator generator = context.chunkGenerator();
+        TownTerrace.Heights heights = heights(generator, context.heightAccessor(), context.randomState(), origin);
+        int floorY = context.heightAccessor().getMinY();
+        return Optional.of(new GenerationStub(center, builder -> assemble(context.structureTemplateManager(), shells, seed, origin,
+                plan -> flat() ? TownTerrace.flat(plan, baseY) : TownTerrace.plan(plan, heights), floorY).forEach(builder::addPiece)));
+    }
+
+    /** 原版地形（没生成区块也能问）：相对 origin 的 (x, z) 处 {地表含水面, 水底}。 */
+    public static TownTerrace.Heights heights(ChunkGenerator generator, net.minecraft.world.level.LevelHeightAccessor accessor,
+                                              net.minecraft.world.level.levelgen.RandomState random, BlockPos origin) {
+        return (x, z) -> new int[] {
+                generator.getFirstOccupiedHeight(origin.getX() + x, origin.getZ() + z, Heightmap.Types.WORLD_SURFACE_WG, accessor, random),
+                generator.getFirstOccupiedHeight(origin.getX() + x, origin.getZ() + z, Heightmap.Types.OCEAN_FLOOR_WG, accessor, random)};
+    }
+
+    /**
+     * 这个世界的镇落在哪个候选点（摸底、挑种子用；和 findGenerationPoint 同一套打分），没有能落的为空。
+     * 返回候选点和那块地的罚分。
+     */
+    public static Optional<Map.Entry<ChunkPos, Integer>> choose(List<ChunkPos> candidates, ChunkGenerator generator,
+                                                                 net.minecraft.world.level.LevelHeightAccessor accessor,
+                                                                 net.minecraft.world.level.levelgen.RandomState random,
+                                                                 Optional<JianghuSites.Layout> layout) {
+        ChunkPos best = null;
+        Site bestSite = null;
+        for (ChunkPos chunk : candidates) {
+            Optional<Site> site = survey(generator, accessor, random, chunk, layout);
+            if (site.isPresent() && (bestSite == null || site.get().score() < bestSite.score())) {
+                best = chunk;
+                bestSite = site.get();
+            }
+        }
+        return best == null ? Optional.empty() : Optional.of(Map.entry(best, bestSite.baseY()));
     }
 
     static long layoutSeed(long worldSeed, ChunkPos chunk) {
@@ -187,11 +226,16 @@ public final class TestTown extends Structure implements SettlementSource {
 
     /** 候选点上的地；压了江湖布局、落水点超过 {@link #MAX_WET} 的放不下。 */
     static Optional<Site> survey(GenerationContext context, ChunkPos chunk, Optional<JianghuSites.Layout> layout) {
+        return survey(context.chunkGenerator(), context.heightAccessor(), context.randomState(), chunk, layout);
+    }
+
+    static Optional<Site> survey(ChunkGenerator generator, net.minecraft.world.level.LevelHeightAccessor accessor,
+                                 net.minecraft.world.level.levelgen.RandomState random, ChunkPos chunk,
+                                 Optional<JianghuSites.Layout> layout) {
         TownLayout.Box area = area(chunk);
         if (!clearOfStory(area, layout)) {
             return Optional.empty();
         }
-        ChunkGenerator generator = context.chunkGenerator();
         int[] heights = new int[SAMPLES * SAMPLES];
         int wet = 0;
         int n = 0;
@@ -199,10 +243,8 @@ public final class TestTown extends Structure implements SettlementSource {
             for (int j = 0; j < SAMPLES; j++) {
                 int x = area.x0() + (area.x1() - area.x0()) * i / (SAMPLES - 1);
                 int z = area.z0() + (area.z1() - area.z0()) * j / (SAMPLES - 1);
-                int surface = generator.getFirstOccupiedHeight(x, z, Heightmap.Types.WORLD_SURFACE_WG, context.heightAccessor(),
-                        context.randomState());
-                int floor = generator.getFirstOccupiedHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, context.heightAccessor(),
-                        context.randomState());
+                int surface = generator.getFirstOccupiedHeight(x, z, Heightmap.Types.WORLD_SURFACE_WG, accessor, random);
+                int floor = generator.getFirstOccupiedHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, accessor, random);
                 if (surface > floor && ++wet > MAX_WET) {
                     return Optional.empty();
                 }
@@ -214,21 +256,40 @@ public final class TestTown extends Structure implements SettlementSource {
         return Optional.of(new Site(sorted[n / 2], sorted[n - 1] - sorted[0] + WET_COST * wet));
     }
 
-    /** 整座镇的结构块：一块占地标记，加每块地一间空壳屋。只读模板尺寸，工作线程上可调。 */
+    /** 整座镇（全镇一个地面高 origin.y）：手放测试用。 */
     public static List<StructurePiece> assemble(StructureTemplateManager templates, List<Shell> shells, long seed, BlockPos origin) {
+        return assemble(templates, shells, seed, origin, plan -> TownTerrace.flat(plan, origin.getY()), -64);
+    }
+
+    /** 布局排好以后按布局定地：平地或分台。 */
+    public static List<TownLayout.House> houses(StructureTemplateManager templates, List<Shell> shells) {
         List<TownLayout.House> houses = new ArrayList<>();
         for (Shell shell : shells) {
             Vec3i size = templates.getOrCreate(shell.template()).getSize();
             houses.add(new TownLayout.House(shell.id(), size.getX(), size.getZ()));
         }
-        TownLayout.Plan plan = TownLayout.plan(seed, SIZE, houses);
+        return houses;
+    }
+
+    /**
+     * 整座镇的结构块：整地块（先落）、占地标记、每块地一间空壳屋（垫在所在那级台面上）。只读模板尺寸，工作线程上可调。
+     * 老做法（{@link #flat()}）不放整地块。floorY 是世界最低一格（整地块的包围盒压在它上面一格）。
+     */
+    public static List<StructurePiece> assemble(StructureTemplateManager templates, List<Shell> shells, long seed, BlockPos origin,
+                                                java.util.function.Function<TownLayout.Plan, TownTerrace.Ground> terrace, int floorY) {
+        TownLayout.Plan plan = TownLayout.plan(seed, SIZE, houses(templates, shells));
+        TownTerrace.Ground ground = terrace.apply(plan);
         List<StructurePiece> pieces = new ArrayList<>();
-        pieces.add(new TownMark(origin, SIZE.side));
+        if (!flat()) {
+            pieces.add(new TownGround(origin, ground, floorY));
+        }
+        pieces.add(new TownMark(origin.atY(ground.center()), SIZE.side, ground.min(), ground.max()));
         for (int i = 0; i < plan.lots().size(); i++) {
             TownLayout.Lot lot = plan.lots().get(i);
             Shell shell = shells.stream().filter(s -> s.id().equals(lot.house().id())).findFirst().orElseThrow();
             Rotation rotation = rotation(lot.turns());
-            BlockPos at = origin.offset(corner(lot.box(), rotation), 0, cornerZ(lot.box(), rotation));
+            BlockPos at = new BlockPos(origin.getX() + corner(lot.box(), rotation), ground.lotLevel(lot.box()),
+                    origin.getZ() + cornerZ(lot.box(), rotation));
             pieces.add(WildWorldgen.housePiece(templates, shell.template(), shell.id() + "#" + i, at, rotation));
         }
         return pieces;
@@ -260,6 +321,8 @@ public final class TestTown extends Structure implements SettlementSource {
         }
         BlockPos origin = mark.get().origin();
         int side = mark.get().side();
+        Optional<TownTerrace.Ground> ground = pieces.stream().filter(TownGround.class::isInstance).map(TownGround.class::cast)
+                .map(TownGround::ground).findFirst();
         List<WildHouse> houses = new ArrayList<>();
         for (StructurePiece piece : pieces) {
             Optional<String> id = WildWorldgen.houseOf(piece);
@@ -274,13 +337,18 @@ public final class TestTown extends Structure implements SettlementSource {
             houses.add(new WildHouse(id.get(), piece.getBoundingBox(), door, facing, false /* 空壳没有门 */, anchors));
         }
         int mid = side / 2;
-        int y = origin.getY() + 1;
-        List<BlockPos> gates = List.of(
-                origin.offset(-TownLayout.GATE_OUT - 1, 1, mid), origin.offset(side + TownLayout.GATE_OUT, 1, mid),
-                origin.offset(mid, 1, -TownLayout.GATE_OUT - 1), origin.offset(mid, 1, side + TownLayout.GATE_OUT));
+        // 城门站人的那一格：门外平台（和门内大街的头一样高）上面一格。
+        List<BlockPos> gates = new ArrayList<>();
+        int[][] spots = {{-TownLayout.GATE_OUT - 1, mid}, {side + TownLayout.GATE_OUT, mid}, {mid, -TownLayout.GATE_OUT - 1},
+                {mid, side + TownLayout.GATE_OUT}};
+        for (int[] spot : spots) {
+            int floor = ground.map(g -> g.at(spot[0], spot[1])).orElse(origin.getY());
+            gates.add(new BlockPos(origin.getX() + spot[0], floor + 1, origin.getZ() + spot[1]));
+        }
         BlockPos center = new BlockPos(origin.getX() + mid, origin.getY(), origin.getZ() + mid);
-        BoundingBox bounds = new BoundingBox(origin.getX(), origin.getY() - 4, origin.getZ(),
-                origin.getX() + side - 1, y + 16, origin.getZ() + side - 1);
+        BoundingBox mbox = mark.get().getBoundingBox();
+        BoundingBox bounds = new BoundingBox(origin.getX(), mbox.minY(), origin.getZ(),
+                origin.getX() + side - 1, mbox.maxY() + 4, origin.getZ() + side - 1);
         return Optional.of(new WildSettlement(WildSettlement.idOf(KIND, center), KIND, center, bounds, houses, gates));
     }
 

@@ -12,16 +12,17 @@ import net.minecraft.world.level.levelgen.structure.StructurePiece;
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext;
 
 /**
- * 镇的整片占地：不落任何方块，只记镇西北角、地面高度和边长，登记聚落时据此算城门；它的范围就是整座镇，
+ * 镇的整片占地：不落任何方块，只记镇西北角、镇心地面高度和边长，登记聚落时据此算城门；它的范围就是整座镇，
  * 结构的范围由它撑满（路网、别的结构按结构范围避让）。
  */
 public final class TownMark extends StructurePiece {
     private final BlockPos origin;
     private final int side;
 
-    TownMark(BlockPos origin, int side) {
-        super(TestTown.MARK, 0, new BoundingBox(origin.getX(), origin.getY() - 4, origin.getZ(),
-                origin.getX() + side - 1, origin.getY() + 12, origin.getZ() + side - 1));
+    /** origin 的 y 是镇心十字口的地面高；包围盒从最低一级台面下 4 格到最高一级上 12 格。 */
+    TownMark(BlockPos origin, int side, int lowest, int highest) {
+        super(TestTown.MARK, 0, new BoundingBox(origin.getX(), lowest - 4, origin.getZ(),
+                origin.getX() + side - 1, highest + 12, origin.getZ() + side - 1));
         this.origin = origin;
         this.side = side;
     }

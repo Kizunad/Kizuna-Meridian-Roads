@@ -49,6 +49,12 @@ sourceSets {
         it.compileClasspath += main.compileClasspath + main.output
         it.runtimeClasspath += main.runtimeClasspath + main.output
     }
+    // 空壳镇走查（TownWalk）编译时要看见 gametest 里的原型镇；只有 -ProadsTownWalk 时才把它装进客户端，
+    // 别的客户端轮次的世界里不多出原型镇。
+    clienttest.compileClasspath += gametest.output
+    if (providers.gradleProperty('roadsTownWalk').isPresent()) {
+        clienttest.runtimeClasspath += gametest.output
+    }
 }
 
 // 量性能的开关原样传给游戏：meridian.roads.disabled（整套不开，对照用）和 meridian.roads.* 测试参数。
