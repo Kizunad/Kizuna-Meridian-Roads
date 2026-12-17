@@ -118,7 +118,7 @@ public final class TownGameTest {
     private static final int TERRACED = FAR + 1024;
 
     /**
-     * 分台落镇（orch 12-16）：按真地形分 1–4 级台，每间屋垫在它那级台面上，地基不悬空、不埋地；大街相邻两格高差不过 1，
+     * 分台落镇（orch 12-16，12-17 ②）：按真地形分台，相邻两区高差不过 TownTerrace.STEP，每间屋垫在它那级台面上，地基不悬空、不埋地；大街相邻两格高差不过 1，
      * 城门外平台和门内大街一样高；镇外一圈接坡，记下接不上的陡坎格数。
      */
     @GameTest(maxTicks = 2400)
@@ -169,8 +169,17 @@ public final class TownGameTest {
                 .map(dev.kizuna.meridian.roads.town.TownGround.class::cast).findFirst().orElseThrow().ground();
         List<String> problems = new ArrayList<>();
         int levels = ground.levels().length;
-        if (levels < 2 || levels > TownTerrace.MAX_LEVELS) {
+        if (levels < 2) {
             problems.add("台面 " + levels + " 级");
+        }
+        // 相邻两区台面高差不过 STEP（orch 12-17 ②：山地级数放开、每级不过 4 格）。
+        List<TownLayout.Box> zoneBoxes = ground.zones().stream().map(TownTerrace.Zone::box).toList();
+        for (int[] pair : TownTerrace.neighbours(zoneBoxes)) {
+            int a = ground.zones().get(pair[0]).level();
+            int b = ground.zones().get(pair[1]).level();
+            if (Math.abs(a - b) > TownTerrace.STEP) {
+                problems.add("相邻两区 " + zoneBoxes.get(pair[0]) + "、" + zoneBoxes.get(pair[1]) + " 差 " + Math.abs(a - b) + " 格");
+            }
         }
         // 地基：每间屋圆石轮廓下面不空，地面层上一格没有实心地形。
         int floating = 0;

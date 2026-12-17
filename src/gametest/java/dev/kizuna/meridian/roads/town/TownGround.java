@@ -110,7 +110,7 @@ public final class TownGround extends StructurePiece {
                 int out = ground.outside(rx, rz);
                 boolean street = ground.street(rx, rz);
                 if (out == 0) {
-                    shape(level, pos, x, z, edge, true, street);
+                    shape(level, pos, x, z, edge, true, street, chunkBB);
                     continue;
                 }
                 int slack = ground.slack(rx, rz);
@@ -125,7 +125,21 @@ public final class TownGround extends StructurePiece {
                     // 原地面在坡的余量里（树也留着）；或者是比坡高的水面（镇外的水不抽干）。
                     continue;
                 }
-                shape(level, pos, x, z, target, false, street && slack == 0);
+                shape(level, pos, x, z, target, false, street && slack == 0, chunkBB);
+            }
+        }
+    }
+
+    /**
+     * 削开的这一格四邻（本区块里的）有岩浆就换成石头：山里的岩浆洞被接坡、台坎切开会流到坡面和街上（12-17 种子 17 西门外）。
+     */
+    private static void seal(WorldGenLevel level, int x, int y, int z, BoundingBox area) {
+        BlockPos.MutableBlockPos next = new BlockPos.MutableBlockPos();
+        int[][] sides = {{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}};
+        for (int[] side : sides) {
+            next.set(x + side[0], y + side[1], z + side[2]);
+            if (area.isInside(next) && level.getFluidState(next).is(net.minecraft.tags.FluidTags.LAVA)) {
+                level.setBlock(next, Blocks.STONE.defaultBlockState(), 2);
             }
         }
     }
@@ -154,7 +168,7 @@ public final class TownGround extends StructurePiece {
      * 地面那一格铺草皮（沙地仍是沙、石头仍是石头），大街铺土路。
      */
     private static void shape(WorldGenLevel level, BlockPos.MutableBlockPos pos, int x, int z, int target, boolean town,
-                              boolean street) {
+                              boolean street, BoundingBox area) {
         int top = Math.max(level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1, target);
         top = Math.min(top, target + CUT);
         for (int y = top; y > target; y--) {
@@ -163,6 +177,7 @@ public final class TownGround extends StructurePiece {
                 continue;
             }
             level.setBlock(pos, Blocks.AIR.defaultBlockState(), 2);
+            seal(level, x, y, z, area);
         }
         int bottom = target;
         while (bottom > level.getMinY() && loose(level.getBlockState(pos.set(x, bottom, z)))) {

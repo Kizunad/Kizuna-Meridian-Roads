@@ -348,7 +348,10 @@ final class TownWalk {
             int ring = dev.kizuna.meridian.roads.town.TownTerrace.RING;
             int cliffs = 0;
             int worst = 0;
+            int walls = 0;
+            int tallest = 0;
             int logs = 0;
+            int lava = 0;
             int leaves = 0;
             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
             for (int x = b.minX() - ring; x <= b.maxX() + ring; x++) {
@@ -363,6 +366,18 @@ final class TownWalk {
                             cliffs++;
                             worst = Math.max(worst, step);
                         }
+                    } else if (x < b.maxX() && z < b.maxZ()) {
+                        // 镇里台与台之间的台坎（orch 12-17 ②：每级不过 TownTerrace.STEP 格）。
+                        int hx = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x + 1, z);
+                        int hz = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z + 1);
+                        int step = Math.max(Math.abs(h - hx), Math.abs(h - hz));
+                        tallest = Math.max(tallest, step);
+                        if (step > dev.kizuna.meridian.roads.town.TownTerrace.STEP) {
+                            walls++;
+                        }
+                    }
+                    if (level.getFluidState(pos.set(x, h - 1, z)).is(net.minecraft.tags.FluidTags.LAVA)) {
+                        lava++;
                     }
                     int top = level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z);
                     for (int y = h; y < top; y++) {
@@ -376,9 +391,10 @@ final class TownWalk {
                     }
                 }
             }
-            return String.format(Locale.ROOT, "台面：%d 级 %s（地面高=间数）；镇外 %d 格接坡里一步高过 1 格的 %d 处（最陡一步 %d 格）；"
-                            + "WH 整片清树%s，镇里和外圈残留原木 %d 格、天然树叶 %d 格%n",
-                    perLevel.size(), perLevel, ring, cliffs, worst,
+            return String.format(Locale.ROOT, "台面：%d 级 %s（地面高=间数）；镇里一步高过 %d 格的 %d 处（最高一步 %d 格，含屋墙）；"
+                            + "镇外 %d 格接坡里一步高过 1 格的 %d 处（最陡一步 %d 格）；"
+                            + "地面上露着的岩浆 %d 格；WH 整片清树%s，镇里和外圈残留原木 %d 格、天然树叶 %d 格%n",
+                    perLevel.size(), perLevel, dev.kizuna.meridian.roads.town.TownTerrace.STEP, walls, tallest, ring, cliffs, worst, lava,
                     groundWaited >= BACKFILL_TIMEOUT ? "等超时了" : "做完了（等了 " + groundWaited + " 刻）", logs, leaves);
         });
     }

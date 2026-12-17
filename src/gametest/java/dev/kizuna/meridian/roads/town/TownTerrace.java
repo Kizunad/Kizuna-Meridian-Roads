@@ -17,13 +17,15 @@ import java.util.List;
  *       一维最优分段，挖填量最小），区里有水的不低于水面；</li>
  *   <li>十字大街：沿街每格取两边区高的平均，再按「每 {@link #RAMP_RUN} 格最多升降 1 格」做成坡，台与台在大街上由坡接上，
  *       排与排之间的横巷、同排两半之间的屋缝就是石阶位；</li>
+ *   <li>山地（orch 12-17 ②）：相邻两区、区和它临的那段大街高差夹到 {@link #STEP} 格以内，来回夹到不再变；
+ *       起伏大的地方级数因此多过 {@link #MAX_LEVELS}，成一层层的山城台地；</li>
  *   <li>别的空地（镇边留白）取最近的区或街的高；</li>
  *   <li>镇外一圈（最多 {@link #RING} 格）按每格 1 格的斜坡接回原地面，城门外 {@link #APRON} 格是和门内大街一样高的平台。</li>
  * </ol>
  * 坐标都相对镇西北角；高是绝对 y（地面那一格，屋模板 y=0 压在这一格）。
  */
 public final class TownTerrace {
-    /** 最多几级台。 */
+    /** 量化时最多几级台（起伏大的地方夹高差以后会多出来，见 {@link #STEP}）。 */
     public static final int MAX_LEVELS = 4;
     /** 量化档位：区高起伏（第 10 到第 90 百分位）小于第 i 个数就用 i+1 级，都不小于就用 {@link #MAX_LEVELS} 级。 */
     static final int[] RELIEF = {2, 6, 10};
@@ -31,6 +33,10 @@ public final class TownTerrace {
     public static final int RING = 24;
     /** 城门外平台几格长。 */
     public static final int APRON = 8;
+    /** 相邻两区、区和它临的大街，高差最多几格（台与台之间砌得起石阶、护坡的高度）。 */
+    public static final int STEP = 4;
+    /** 夹高差最多来回几轮。 */
+    static final int SETTLE_ROUNDS = 64;
     /** 大街坡：每升降 1 格至少走几格。 */
     public static final int RAMP_RUN = 2;
     /** 地形取样间距（格）。 */
@@ -237,12 +243,46 @@ public final class TownTerrace {
             }
         }
         int[] level = quantize(raw, weight, count);
+        for (int k = 0; k < level.length; k++) {
+            level[k] = Math.max(level[k], water[k]);
+        }
+        // 山地（orch 12-17 ②）：分级以后相邻两区、区和它临的大街高差都夹到 STEP 以内，级数可以多过 MAX_LEVELS。
+        // 夹的时候台面只取「最低一级 + STEP 的倍数」，台坎都是整 STEP 格，不碎成一格一格的。用不着夹的（缓坡）照量化的级不动。
+        List<int[]> pairs = neighbours(boxes);
+        Streets streets = streets(side, boxes, level);
+        if (steep(side, boxes, level, pairs, streets)) {
+            int base = Arrays.stream(level).min().orElseThrow();
+            for (int k = 0; k < level.length; k++) {
+                level[k] = Math.max(snap(level[k], base), up(water[k], base));
+            }
+            streets = streets(side, boxes, level);
+            for (int round = 0; round < SETTLE_ROUNDS; round++) {
+                boolean changed = settleOnStreets(side, boxes, level, water, streets, base);
+                changed |= settlePairs(pairs, level, water, base);
+                streets = streets(side, boxes, level);
+                if (!changed) {
+                    break;
+                }
+            }
+        }
         List<Zone> zones = new ArrayList<>();
         java.util.TreeSet<Integer> levels = new java.util.TreeSet<>();
         for (int k = 0; k < boxes.size(); k++) {
-            int y = Math.max(level[k], water[k]);
-            zones.add(new Zone(boxes.get(k), y, raw[k]));
-            levels.add(y);
+            zones.add(new Zone(boxes.get(k), level[k], raw[k]));
+            levels.add(level[k]);
+        }
+        return new Ground(side, zones, streets.northSouth(), streets.eastWest(), levels.stream().mapToInt(Integer::intValue).toArray(),
+                relief, wetCount);
+    }
+
+    /** 两条大街逐格的高。 */
+    record Streets(int[] northSouth, int[] eastWest) { }
+
+    /** 按区高做两条大街：沿街取两边区高的平均，路口钉成同高，再做坡。 */
+    static Streets streets(int side, List<TownLayout.Box> boxes, int[] level) {
+        List<Zone> zones = new ArrayList<>();
+        for (int k = 0; k < boxes.size(); k++) {
+            zones.add(new Zone(boxes.get(k), level[k], level[k]));
         }
         int[] northSouth = street(side, zones, true);
         int[] eastWest = street(side, zones, false);
@@ -253,9 +293,116 @@ public final class TownTerrace {
         eastWest = ramp(pin(eastWest, mid, cross));
         // 做完坡路口可能偏了一两格：两条街都按路口为顶点的坡夹一下，路口整块同高、出路口照样每两格最多升降 1。
         int crossing = northSouth[mid];
-        northSouth = hold(northSouth, mid, crossing);
-        eastWest = hold(eastWest, mid, crossing);
-        return new Ground(side, zones, northSouth, eastWest, levels.stream().mapToInt(Integer::intValue).toArray(), relief, wetCount);
+        return new Streets(hold(northSouth, mid, crossing), hold(eastWest, mid, crossing));
+    }
+
+    /** 相邻（挨着或只隔一格）的两区，下标成对；隔着大街的不算，它们各自和大街比。 */
+    public static List<int[]> neighbours(List<TownLayout.Box> boxes) {
+        List<int[]> out = new ArrayList<>();
+        for (int a = 0; a < boxes.size(); a++) {
+            TownLayout.Box grown = grow(boxes.get(a), 2);
+            for (int b = a + 1; b < boxes.size(); b++) {
+                if (grown.overlaps(boxes.get(b))) {
+                    out.add(new int[] {a, b});
+                }
+            }
+        }
+        return out;
+    }
+
+    private static TownLayout.Box grow(TownLayout.Box box, int by) {
+        return new TownLayout.Box(box.x0() - by, box.z0() - by, box.x1() + by, box.z1() + by);
+    }
+
+    /**
+     * 临街的区：沿它那段临街面，大街最高 hi、最低 lo，区高夹进 [hi−STEP, lo+STEP]（夹不进就取正中）。
+     * 「临街」照 {@link #street} 的看法：区离街边 12 格以内。
+     */
+    static boolean settleOnStreets(int side, List<TownLayout.Box> boxes, int[] level, int[] water, Streets streets, int base) {
+        int mid = side / 2;
+        int half = TownLayout.STREET / 2;
+        boolean changed = false;
+        for (int k = 0; k < boxes.size(); k++) {
+            TownLayout.Box box = boxes.get(k);
+            int lo = Integer.MAX_VALUE;
+            int hi = Integer.MIN_VALUE;
+            if (box.x1() >= mid - half - 12 && box.x0() <= mid + half + 12) {
+                for (int z = Math.max(0, box.z0()); z <= Math.min(side - 1, box.z1()); z++) {
+                    lo = Math.min(lo, streets.northSouth()[z]);
+                    hi = Math.max(hi, streets.northSouth()[z]);
+                }
+            }
+            if (box.z1() >= mid - half - 12 && box.z0() <= mid + half + 12) {
+                for (int x = Math.max(0, box.x0()); x <= Math.min(side - 1, box.x1()); x++) {
+                    lo = Math.min(lo, streets.eastWest()[x]);
+                    hi = Math.max(hi, streets.eastWest()[x]);
+                }
+            }
+            if (lo > hi) {
+                continue;
+            }
+            int from = hi - STEP;
+            int to = lo + STEP;
+            int y = snap(from > to ? Math.floorDiv(lo + hi, 2) : Math.clamp(level[k], from, to), base);
+            if (y < from && up(from, base) <= to) {
+                y = up(from, base);
+            } else if (y > to && up(from, base) <= to) {
+                y = up(to - STEP + 1, base);
+            }
+            y = Math.max(y, up(water[k], base));
+            if (y != level[k]) {
+                level[k] = y;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    /** 相邻两区差过 STEP 的，高的降一级（有水的不低于水面），还差过就低的升一级；一轮只挪一级，来回几轮夹到位。 */
+    static boolean settlePairs(List<int[]> pairs, int[] level, int[] water, int base) {
+        boolean changed = false;
+        for (int[] pair : pairs) {
+            int hi = level[pair[0]] >= level[pair[1]] ? pair[0] : pair[1];
+            int lo = hi == pair[0] ? pair[1] : pair[0];
+            if (level[hi] - level[lo] <= STEP) {
+                continue;
+            }
+            if (level[hi] - STEP >= up(water[hi], base)) {
+                level[hi] -= STEP;
+            }
+            if (level[hi] - level[lo] > STEP) {
+                level[lo] += STEP;
+            }
+            changed = true;
+        }
+        return changed;
+    }
+
+    /** 有没有相邻两区、或区和它临的大街差过 STEP（要不要夹）。 */
+    static boolean steep(int side, List<TownLayout.Box> boxes, int[] level, List<int[]> pairs, Streets streets) {
+        for (int[] pair : pairs) {
+            if (Math.abs(level[pair[0]] - level[pair[1]]) > STEP) {
+                return true;
+            }
+        }
+        int[] probe = level.clone();
+        int[] dry = new int[level.length];
+        Arrays.fill(dry, Integer.MIN_VALUE);
+        settleOnStreets(side, boxes, probe, dry, streets, Integer.MIN_VALUE);
+        return !Arrays.equals(probe, level);
+    }
+
+    /** 就近落到 base + STEP 的倍数上；base 为 MIN_VALUE 时不落格（只夹）。 */
+    static int snap(int y, int base) {
+        return base == Integer.MIN_VALUE ? y : base + Math.round((y - base) / (float) STEP) * STEP;
+    }
+
+    /** 往上落到 base + STEP 的倍数上（水面用：不低于它）。 */
+    static int up(int y, int base) {
+        if (base == Integer.MIN_VALUE || y == Integer.MIN_VALUE) {
+            return y;
+        }
+        return base + Math.ceilDiv(y - base, STEP) * STEP;
     }
 
     /** 分区：每排按排中间那道屋缝切成两半（屋缝和横巷归它挨着的那一半）；一排只有一间的不切。 */
