@@ -23,3 +23,10 @@
 `/meridian_roads status [半径]`（OP）：附近每条路的状态（已规划、铺设中、铺完、失败）和失败原因，最后一行是耗时统计。
 
 性能实测和结论见 [Performance.md](Performance.md)。
+
+## 给别的附属用
+
+`dev.kizuna.meridian.roads.api.RoadLines`，只读，只在服务端主线程调，不载入区块：
+
+- `nearest(level, pos, radius, reach)`：离某处最近的一段已铺好的路，带沿路的点和两头的地名。没铺的、过水的地方断开。
+- `onRoad(level, pos)`：这一格在不在路面上。剧情的 `FamePlaces.onRoad` 问的也是它。

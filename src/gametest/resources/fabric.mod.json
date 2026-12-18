@@ -8,7 +8,8 @@
       "dev.kizuna.meridian.roads.world.RoadsGameTest",
       "dev.kizuna.meridian.roads.world.KeepoutGameTest",
       "dev.kizuna.meridian.roads.world.TownGameTest",
-      "dev.kizuna.meridian.roads.world.LegacyGameTest"
+      "dev.kizuna.meridian.roads.world.LegacyGameTest",
+      "dev.kizuna.meridian.roads.world.RoadLinesGameTest"
     ],
     "main": [
       "dev.kizuna.meridian.roads.town.TestTownSetup"

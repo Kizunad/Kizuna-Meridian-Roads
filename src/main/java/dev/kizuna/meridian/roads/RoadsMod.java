@@ -1,8 +1,10 @@
 package dev.kizuna.meridian.roads;
 
+import dev.kizuna.meridian.roads.api.RoadLines;
 import dev.kizuna.meridian.roads.world.RoadFeature;
 import dev.kizuna.meridian.roads.world.Roads;
 import dev.kizuna.meridian.roads.world.RoadsCommand;
+import dev.kizuna.meridian.story.fabric.FamePlaces;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.biome.v1.BiomeModifications;
 import net.fabricmc.fabric.api.biome.v1.BiomeSelectors;
@@ -34,6 +36,8 @@ public final class RoadsMod implements ModInitializer {
         BiomeModifications.addFeature(BiomeSelectors.foundInOverworld(), GenerationStep.Decoration.TOP_LAYER_MODIFICATION,
                 ResourceKey.create(Registries.PLACED_FEATURE, id("road")));
         ServerLifecycleEvents.SERVER_STARTED.register(Roads::start);
+        // 剧情问「在不在路上」时答路网的：访客的场合、传言纸都从那一处读。
+        FamePlaces.roadProbe(RoadLines::onRoad);
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> Roads.stop());
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             Roads roads = Roads.current();
