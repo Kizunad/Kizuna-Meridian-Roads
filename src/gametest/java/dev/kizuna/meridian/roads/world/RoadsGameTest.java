@@ -250,6 +250,42 @@ public final class RoadsGameTest {
         test.succeed();
     }
 
+    /** 坡正好跨在区块边上：低的那块单独铺，也看得见邻块高一格的路面，边上那格照样补半砖（orch 12-18 ③，走得上去）。 */
+    @GameTest(maxTicks = 400)
+    public void slopeAcrossChunksGetsHalfSlab(GameTestHelper test) {
+        ServerLevel level = test.getLevel();
+        BlockPos low = chunkCorner(test, CROSS_PLOT);
+        int cx = low.getX() >> 4;
+        int cz = low.getZ() >> 4;
+        level.setChunkForced(cx, cz, true);
+        level.setChunkForced(cx + 1, cz, true);
+        level.getChunk(cx + 1, cz);
+        int y = low.getY();
+        for (int x = 0; x < 32; x++) {
+            for (int z = 0; z < 16; z++) {
+                int top = x < 16 ? y : y + 1;
+                for (int h = y - 2; h <= y + 6; h++) {
+                    level.setBlock(low.offset(x, h - y, z), h == top ? Blocks.GRASS_BLOCK.defaultBlockState()
+                            : h < top ? Blocks.DIRT.defaultBlockState() : Blocks.AIR.defaultBlockState(), 2);
+                }
+            }
+        }
+        Route route = Route.planned("test:cross", RoadKind.PATH, "西", "东",
+                List.of(new int[] {low.getX() + 2, low.getZ() + 8}, new int[] {low.getX() + 29, low.getZ() + 8}),
+                Optional.empty(), new int[0]);
+        Paver.Job job = new Paver.Job(route, Raster.chunk(cx, cz));
+        while (!job.step(level, Backfill.FLAGS, Paver.SLICE)) {
+            // 一份接一份。
+        }
+        var edge = level.getBlockState(low.offset(15, 1, 8));
+        test.assertTrue(edge.is(Blocks.COBBLESTONE_SLAB) || edge.is(Blocks.MOSSY_COBBLESTONE_SLAB), "区块边上那格应补半砖，是 " + edge);
+        test.assertTrue(level.getBlockState(low.offset(14, 1, 8)).isAir(), "离坡两格的不该有半砖");
+        test.assertTrue(level.getBlockState(low.offset(16, 1, 8)).is(Blocks.GRASS_BLOCK), "邻块不归这一份铺");
+        level.setChunkForced(cx, cz, false);
+        level.setChunkForced(cx + 1, cz, false);
+        test.succeed();
+    }
+
     /**
      * 先去过、后铺路：区块先载入（强制载入），之后才收下一条穿过它的路；补铺在主线程按预算把这块铺上，
      * 没载入的那块不去载入、不生成；铺完记进已铺。
@@ -339,6 +375,9 @@ public final class RoadsGameTest {
         test.assertTrue(!cells.isEmpty(), "没有路面");
         test.succeed();
     }
+
+    /** 跨区块那条用例占的场地号（别的用例用 0 起的小号）。 */
+    private static final int CROSS_PLOT = 12;
 
     /** 离夹具很远的一块区块（按 slot 错开），返回区块西北角、测试地面那一层。 */
     private static BlockPos chunkCorner(GameTestHelper test, int slot) {

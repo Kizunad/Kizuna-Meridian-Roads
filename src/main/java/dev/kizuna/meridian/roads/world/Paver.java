@@ -235,11 +235,27 @@ public final class Paver {
         // 半砖：四邻里有路面高出一格的，这格上面补半砖。
         for (int[] side : SIDES) {
             Integer other = grounds.get(key(x + side[0], z + side[1]));
+            if (other == null) {
+                other = beyond(level, route, x, z, x + side[0], z + side[1]);
+            }
             if (other != null && other == y + 1 && level.getBlockState(at.above()).isAir()) {
                 level.setBlock(at.above(), slab(x, z), flags);
                 break;
             }
         }
+    }
+
+    /**
+     * 邻块里挨着的那格路面的高：是这条路的路面、邻块也已经在了才看（只读，补铺时不去加载区块），否则为空。
+     * 不看的话，坡正好跨在区块边上时低的那格不补半砖，高的那格有半砖，一步就高过 1 格、走不上去。
+     */
+    private static Integer beyond(WorldGenLevel level, Route route, int x, int z, int nx, int nz) {
+        long chunk = Raster.chunk(nx >> 4, nz >> 4);
+        if (chunk == Raster.chunk(x >> 4, z >> 4) || !level.hasChunk(nx >> 4, nz >> 4)
+                || route.cells().getOrDefault(chunk, List.of()).stream().noneMatch(cell -> cell.x() == nx && cell.z() == nz)) {
+            return null;
+        }
+        return ground(level, nx, nz);
     }
 
     /** 原地面：从地表往下，穿过空气、草花、树叶树干和路上的半砖，第一格别的方块。 */
@@ -276,6 +292,11 @@ public final class Paver {
     private static boolean ownSlab(BlockState state) {
         return (state.is(Blocks.COBBLESTONE_SLAB) || state.is(Blocks.MOSSY_COBBLESTONE_SLAB))
                 && state.getValue(SlabBlock.TYPE) == SlabType.BOTTOM;
+    }
+
+    /** 官道的路面材料（按坐标定，和铺路铺的一模一样）：聚落自己铺的大街、城门口拿它接官道。下面那格要先放好。 */
+    public static BlockState trunkSurface(WorldGenLevel level, BlockPos at) {
+        return surface(level, RoadKind.TRUNK, at, false);
     }
 
     /**

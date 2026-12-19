@@ -218,8 +218,25 @@ public final class TownGameTest {
         if (floating > 0 || buried > 0) {
             problems.add("地基悬空 " + floating + " 格、埋地 " + buried + " 格");
         }
-        // 大街：相邻两格的地面高最多差 1；城门外平台和门内大街头一样高。
         int side = ground.side();
+        // 屋占的地以外，镇里相邻两格地面高差不过 STEP（orch 12-18 ①：镇角空地曾在两级台碰头的斜缝上一步高 8 格）。
+        boolean[] lot = new boolean[side * side];
+        for (TownLayout.Box box : ground.lots()) {
+            for (int z = box.z0(); z <= box.z1(); z++) {
+                java.util.Arrays.fill(lot, z * side + box.x0(), z * side + box.x1() + 1, true);
+            }
+        }
+        for (int z = 0; z < side; z++) {
+            for (int x = 0; x < side; x++) {
+                for (int[] next : new int[][] {{x + 1, z}, {x, z + 1}}) {
+                    if (next[0] < side && next[1] < side && !lot[z * side + x] && !lot[next[1] * side + next[0]]
+                            && Math.abs(ground.at(x, z) - ground.at(next[0], next[1])) > TownTerrace.STEP) {
+                        problems.add("镇里 " + x + "," + z + " 一步高 " + Math.abs(ground.at(x, z) - ground.at(next[0], next[1])) + " 格");
+                    }
+                }
+            }
+        }
+        // 大街：相邻两格的地面高最多差 1；城门外平台和门内大街头一样高。
         int mid = side / 2;
         int steep = 0;
         for (int t = 1; t < side; t++) {
@@ -237,6 +254,33 @@ public final class TownGameTest {
                 if (out != in) {
                     problems.add("城门外平台 " + (area.x0() + spot[0]) + "," + (area.z0() + spot[1]) + " 高 " + out + "，门内 " + in);
                 }
+            }
+        }
+        // 引道（orch 12-19）：四扇城门各一条，从平台外沿起至少 16 格，落地后每一步都不过 1 格，末端接平外头的自然地面。
+        if (ground.leads().size() != 4) {
+            problems.add("引道 " + ground.leads().size() + " 条");
+        }
+        for (int[] lead : ground.leads()) {
+            if (lead.length < 3 * (ring - TownTerrace.APRON)) {
+                problems.add("引道只有 " + lead.length / 3 + " 格");
+            }
+            int last = Integer.MIN_VALUE;
+            int lx = 0;
+            int lz = 0;
+            for (int i = 0; i < lead.length; i += 3) {
+                lx = lead[i];
+                lz = lead[i + 1];
+                int here = surface(level, area.x0() + lx, area.z0() + lz);
+                if (here != lead[i + 2] || last != Integer.MIN_VALUE && Math.abs(here - last) > 1) {
+                    problems.add("引道 " + lx + "," + lz + " 高 " + here + "，该是 " + lead[i + 2] + "，上一格 " + last);
+                }
+                last = here;
+            }
+            int ox = lx <= -ring ? -1 : lx >= side - 1 + ring ? 1 : 0;
+            int oz = ox != 0 ? 0 : lz < 0 ? -1 : 1;
+            int beyond = surface(level, area.x0() + lx + ox, area.z0() + lz + oz);
+            if (Math.abs(beyond - last) > 1) {
+                problems.add("引道末端 " + lx + "," + lz + " 高 " + last + "，外头自然地面 " + beyond);
             }
         }
         // 镇外接坡：镇边往外一格一格看，一步高过 1 的记为陡坎（原地形比坡还陡、超出 24 格的才会有）。

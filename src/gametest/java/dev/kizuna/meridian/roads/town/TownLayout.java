@@ -19,6 +19,8 @@ public final class TownLayout {
     public static final int REACH = 8;
     public static final int STREET = 5;
     static final int LANE = 3;
+    /** 屋和大街之间留几格。 */
+    static final int STREET_GAP = 1;
     public static final int MARGIN = 6;
     /** 城门在镇界外几格（路网接这里）。 */
     public static final int GATE_OUT = 2;
@@ -84,10 +86,12 @@ public final class TownLayout {
         List<Gate> gates = List.of(new Gate("west", -GATE_OUT - 1, mid), new Gate("east", side + GATE_OUT, mid),
                 new Gate("north", mid, -GATE_OUT - 1), new Gate("south", mid, side + GATE_OUT));
         // 每个象限一排排往下摆，排与排之间隔一条横巷；一排的屋门朝紧挨着的那条街巷（南边有巷朝南，不然朝北）。
-        int[][] quads = {{MARGIN, MARGIN, mid - STREET / 2 - 1, mid - STREET / 2 - 1},
-                {mid + STREET / 2 + 1, MARGIN, side - 1 - MARGIN, mid - STREET / 2 - 1},
-                {MARGIN, mid + STREET / 2 + 1, mid - STREET / 2 - 1, side - 1 - MARGIN},
-                {mid + STREET / 2 + 1, mid + STREET / 2 + 1, side - 1 - MARGIN, side - 1 - MARGIN}};
+        // 屋和大街之间留一格：大街顺坡升降、屋占的地是平的，两边高差大时这一格在中间垫一级（orch 12-18 ①）。
+        int before = mid - STREET / 2 - 1 - STREET_GAP;
+        int after = mid + STREET / 2 + 1 + STREET_GAP;
+        int far = side - 1 - MARGIN;
+        int[][] quads = {{MARGIN, MARGIN, before, before}, {after, MARGIN, far, before},
+                {MARGIN, after, before, far}, {after, after, far, far}};
         int deepest = houses.stream().mapToInt(House::depth).max().orElseThrow();
         List<Lot> lots = new ArrayList<>();
         List<Box> rows = new ArrayList<>();

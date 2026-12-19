@@ -1,5 +1,6 @@
 package dev.kizuna.meridian.roads.town;
 
+import dev.kizuna.meridian.roads.world.Paver;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.core.BlockPos;
@@ -51,9 +52,23 @@ public final class TownGround extends StructurePiece {
             zones.add(new TownTerrace.Zone(new TownLayout.Box(zoneData[i], zoneData[i + 1], zoneData[i + 2], zoneData[i + 3]),
                     zoneData[i + 4], zoneData[i + 5]));
         }
-        this.ground = new TownTerrace.Ground(side, zones, tag.getIntArray("NorthSouth").orElse(new int[side]),
+        int[] lotData = tag.getIntArray("Lots").orElse(new int[0]);
+        List<TownLayout.Box> lots = new ArrayList<>();
+        for (int i = 0; i + 3 < lotData.length; i += 4) {
+            lots.add(new TownLayout.Box(lotData[i], lotData[i + 1], lotData[i + 2], lotData[i + 3]));
+        }
+        this.ground = new TownTerrace.Ground(side, zones, lots, tag.getIntArray("NorthSouth").orElse(new int[side]),
                 tag.getIntArray("EastWest").orElse(new int[side]), tag.getIntArray("Levels").orElse(new int[0]),
-                tag.getIntOr("Relief", 0), tag.getIntOr("Wet", 0));
+                tag.getIntOr("Relief", 0), tag.getIntOr("Wet", 0), leads(tag.getIntArray("Leads").orElse(new int[0])));
+    }
+
+    /** 引道存成一串：每条先写格数，再写逐格的 x、z、高。 */
+    private static List<int[]> leads(int[] data) {
+        List<int[]> leads = new ArrayList<>();
+        for (int i = 0; i < data.length; i += 1 + 3 * data[i]) {
+            leads.add(java.util.Arrays.copyOfRange(data, i + 1, i + 1 + 3 * data[i]));
+        }
+        return leads;
     }
 
     private static BoundingBox box(BlockPos origin, int side, int floorY) {
@@ -85,6 +100,10 @@ public final class TownGround extends StructurePiece {
             zones[i++] = zone.raw();
         }
         tag.putIntArray("Zones", zones);
+        tag.putIntArray("Lots", ground.lots().stream()
+                .flatMapToInt(lot -> java.util.stream.IntStream.of(lot.x0(), lot.z0(), lot.x1(), lot.z1())).toArray());
+        tag.putIntArray("Leads", ground.leads().stream().flatMapToInt(lead -> java.util.stream.IntStream.concat(
+                java.util.stream.IntStream.of(lead.length / 3), java.util.Arrays.stream(lead))).toArray());
         tag.putIntArray("NorthSouth", ground.northSouth());
         tag.putIntArray("EastWest", ground.eastWest());
         tag.putIntArray("Levels", ground.levels());
@@ -106,26 +125,21 @@ public final class TownGround extends StructurePiece {
             for (int z = fromZ; z <= toZ; z++) {
                 int rx = x - origin.getX();
                 int rz = z - origin.getZ();
-                int edge = ground.at(rx, rz);
-                int out = ground.outside(rx, rz);
-                boolean street = ground.street(rx, rz);
-                if (out == 0) {
-                    shape(level, pos, x, z, edge, true, street, chunkBB);
+                if (ground.outside(rx, rz) == 0) {
+                    shape(level, pos, x, z, ground.at(rx, rz), true, ground.street(rx, rz), chunkBB);
                     continue;
                 }
-                int slack = ground.slack(rx, rz);
-                if (slack > ring) {
-                    continue;
-                }
+                int[] range = ground.range(rx, rz);
+                boolean paved = ground.paved(rx, rz);
                 int top = level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1;
                 int natural = surface(level, pos, x, top, z);
-                int target = Math.clamp(natural, edge - slack, edge + slack);
+                int target = Math.clamp(natural, range[0], range[1]);
                 boolean liquid = !level.getBlockState(pos.set(x, natural, z)).getFluidState().isEmpty();
-                if (target == natural || liquid && target < natural) {
+                if (target == natural && !paved || liquid && target < natural) {
                     // 原地面在坡的余量里（树也留着）；或者是比坡高的水面（镇外的水不抽干）。
                     continue;
                 }
-                shape(level, pos, x, z, target, false, street && slack == 0, chunkBB);
+                shape(level, pos, x, z, target, false, paved, chunkBB);
             }
         }
     }
@@ -165,7 +179,7 @@ public final class TownGround extends StructurePiece {
 
     /**
      * 一列整成 target 高：上面的削掉（镇里连水一起削；镇外不碰水），下面的空当垫成和底下实地一样的土石，
-     * 地面那一格铺草皮（沙地仍是沙、石头仍是石头），大街铺土路。
+     * 地面那一格铺草皮（沙地仍是沙、石头仍是石头），大街、城门外平台和引道铺官道那套路面（orch 12-18 ②，和接上来的官道一个样）。
      */
     private static void shape(WorldGenLevel level, BlockPos.MutableBlockPos pos, int x, int z, int target, boolean town,
                               boolean street, BoundingBox area) {
@@ -189,7 +203,7 @@ public final class TownGround extends StructurePiece {
             level.setBlock(pos.set(x, y, z), soil, 2);
         }
         BlockState ground = bottom == target ? below : soil;
-        BlockState face = face(ground, street);
+        BlockState face = street ? Paver.trunkSurface(level, new BlockPos(x, target, z)) : face(ground);
         if (bottom < target || face != ground) {
             level.setBlock(pos.set(x, target, z), face, 2);
         }
@@ -204,14 +218,11 @@ public final class TownGround extends StructurePiece {
         return Blocks.DIRT.defaultBlockState();
     }
 
-    /** 地面那一格：泥土类换成草皮（大街换成土路），沙、石头、沙砾这类照旧。 */
-    static BlockState face(BlockState ground, boolean street) {
+    /** 地面那一格：泥土类换成草皮，沙、石头、沙砾这类照旧。 */
+    static BlockState face(BlockState ground) {
         boolean earthy = ground.is(Blocks.DIRT) || ground.is(Blocks.GRASS_BLOCK) || ground.is(Blocks.COARSE_DIRT)
                 || ground.is(Blocks.PODZOL) || ground.is(Blocks.MYCELIUM) || ground.is(Blocks.ROOTED_DIRT) || ground.is(Blocks.MUD)
                 || ground.is(Blocks.DIRT_PATH);
-        if (!earthy) {
-            return ground;
-        }
-        return street ? Blocks.DIRT_PATH.defaultBlockState() : Blocks.GRASS_BLOCK.defaultBlockState();
+        return earthy ? Blocks.GRASS_BLOCK.defaultBlockState() : ground;
     }
 }

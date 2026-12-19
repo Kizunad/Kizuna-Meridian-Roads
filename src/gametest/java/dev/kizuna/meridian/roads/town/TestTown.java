@@ -313,6 +313,9 @@ public final class TestTown extends Structure implements SettlementSource {
         return rotation == Rotation.CLOCKWISE_180 || rotation == Rotation.COUNTERCLOCKWISE_90 ? box.z1() : box.z0();
     }
 
+    /** 走查用：每座落下的镇，各城门（西、东、北、南，和 gates 同序）引道中心线的世界坐标。 */
+    public static final Map<String, List<List<BlockPos>>> LEADS = new java.util.concurrent.ConcurrentHashMap<>();
+
     @Override
     public Optional<WildSettlement> describe(List<StructurePiece> pieces) {
         Optional<TownMark> mark = pieces.stream().filter(TownMark.class::isInstance).map(TownMark.class::cast).findFirst();
@@ -349,7 +352,15 @@ public final class TestTown extends Structure implements SettlementSource {
         BoundingBox mbox = mark.get().getBoundingBox();
         BoundingBox bounds = new BoundingBox(origin.getX(), mbox.minY(), origin.getZ(),
                 origin.getX() + side - 1, mbox.maxY() + 4, origin.getZ() + side - 1);
-        return Optional.of(new WildSettlement(WildSettlement.idOf(KIND, center), KIND, center, bounds, houses, gates));
+        String id = WildSettlement.idOf(KIND, center);
+        LEADS.put(id, ground.map(TownTerrace.Ground::leads).orElse(List.of()).stream().map(lead -> {
+            List<BlockPos> cells = new ArrayList<>();
+            for (int i = 0; i < lead.length; i += 3) {
+                cells.add(new BlockPos(origin.getX() + lead[i], lead[i + 2], origin.getZ() + lead[i + 1]));
+            }
+            return cells;
+        }).toList());
+        return Optional.of(new WildSettlement(id, KIND, center, bounds, houses, gates));
     }
 
     @Override

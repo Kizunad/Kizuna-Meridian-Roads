@@ -1,6 +1,5 @@
 package dev.kizuna.meridian.roads.town;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -19,8 +18,12 @@ import java.util.List;
  *       排与排之间的横巷、同排两半之间的屋缝就是石阶位；</li>
  *   <li>山地（orch 12-17 ②）：相邻两区、区和它临的那段大街高差夹到 {@link #STEP} 格以内，来回夹到不再变；
  *       起伏大的地方级数因此多过 {@link #MAX_LEVELS}，成一层层的山城台地；</li>
- *   <li>别的空地（镇边留白）取最近的区或街的高；</li>
- *   <li>镇外一圈（最多 {@link #RING} 格）按每格 1 格的斜坡接回原地面，城门外 {@link #APRON} 格是和门内大街一样高的平台。</li>
+ *   <li>别的空地（镇边留白、排尾剩下的地）在四周的区和街之间按每格 1 格做成坡；屋占的地和大街不动，
+ *       其余每格再夹到相邻两格高差不过 {@link #STEP}（orch 12-18 ①）；</li>
+ *   <li>镇外一圈（最多 {@link #RING} 格）按每格 1 格的斜坡接回原地面，城门外 {@link #APRON} 格是和门内大街一样高的平台；
+ *       镇边相邻两格差一级台的地方，镇外的坡照样一格只升降 1（orch 12-18 ③，{@link Ground#range}）。</li>
+ *   <li>引道（orch 12-19）：每扇城门从平台外沿再铺一段到外圈边上（至少 {@link #RING} − {@link #APRON} 格），一步升降不过 1 格，
+ *       末端接平自然地面；正前方是山崖、水面就斜着走，挑近处接得平的地方落脚（{@link #leads}）。</li>
  * </ol>
  * 坐标都相对镇西北角；高是绝对 y（地面那一格，屋模板 y=0 压在这一格）。
  */
@@ -35,6 +38,12 @@ public final class TownTerrace {
     public static final int APRON = 8;
     /** 相邻两区、区和它临的大街，高差最多几格（台与台之间砌得起石阶、护坡的高度）。 */
     public static final int STEP = 4;
+    /** 引道中心线两边各铺几格。 */
+    static final int LEAD_HALF = 1;
+    /** 引道末端隔几格试一个落脚点；最多往旁边偏半个镇边（整面山崖堵着城门时，贴着镇边走到崖矮下去的地方）。 */
+    static final int LEAD_STEP = 3;
+    /** 引道末端往外再看几格自然地面走不走得动。 */
+    static final int LEAD_LOOK = 8;
     /** 夹高差最多来回几轮。 */
     static final int SETTLE_ROUNDS = 64;
     /** 大街坡：每升降 1 格至少走几格。 */
@@ -60,29 +69,42 @@ public final class TownTerrace {
      * <ul>
      * <li>side：边长</li>
      * <li>zones：分区（互不重叠）</li>
+     * <li>lots：屋占的地（相对坐标），整块平在所在那区的高上</li>
      * <li>northSouth、eastWest：南北大街沿 z、东西大街沿 x 逐格的高</li>
      * <li>levels：台面的几级高（从低到高）</li>
      * <li>relief、wet：区高起伏、落水的取样点数（摸底用）</li>
+     * <li>leads：各城门的引道，每条是中心线逐格的 x、z、高（从平台外沿往外）</li>
      * </ul>
      */
     public static final class Ground {
         private final int side;
         private final List<Zone> zones;
+        private final List<TownLayout.Box> lots;
         private final int[] northSouth;
         private final int[] eastWest;
         private final int[] levels;
         private final int relief;
         private final int wet;
         private volatile int[] field;
+        private final List<int[]> leads;
+        private volatile Ring ranges;
 
-        public Ground(int side, List<Zone> zones, int[] northSouth, int[] eastWest, int[] levels, int relief, int wet) {
+        public Ground(int side, List<Zone> zones, List<TownLayout.Box> lots, int[] northSouth, int[] eastWest, int[] levels, int relief, int wet,
+                      List<int[]> leads) {
             this.side = side;
             this.zones = List.copyOf(zones);
+            this.lots = List.copyOf(lots);
             this.northSouth = northSouth.clone();
             this.eastWest = eastWest.clone();
             this.levels = levels.clone();
             this.relief = relief;
             this.wet = wet;
+            this.leads = leads.stream().map(int[]::clone).toList();
+        }
+
+        /** 各城门的引道（相对坐标）：中心线逐格的 x、z、高，从平台外沿往外。 */
+        public List<int[]> leads() {
+            return leads.stream().map(int[]::clone).toList();
         }
 
         public int side() {
@@ -91,6 +113,10 @@ public final class TownTerrace {
 
         public List<Zone> zones() {
             return zones;
+        }
+
+        public List<TownLayout.Box> lots() {
+            return lots;
         }
 
         public int[] northSouth() {
@@ -137,23 +163,36 @@ public final class TownTerrace {
         }
 
         /**
-         * 镇外 (x, z)（相对坐标）接坡的余量：离镇边 d 格的地面可以比镇边高低 slack 格。
-         * 城门外大街宽的那一条、{@link #APRON} 格以内余量为 0（平台），平台两边和外头从平台起算。
+         * 镇外 (x, z)（相对坐标，离镇边不过 {@link #RING} 格）的地面该在哪两个高之间：{最低, 最高}，原地面在里头就不动。
+         * 平台和引道上两个数相等；相邻两格（斜着也算）的最低、最高都最多差 1，削垫出来的坡每一步都走得上去。
          */
-        public int slack(int x, int z) {
-            int dx = x < 0 ? -x : Math.max(0, x - side + 1);
-            int dz = z < 0 ? -z : Math.max(0, z - side + 1);
-            int d = Math.max(dx, dz);
-            int mid = side / 2;
-            int half = TownLayout.STREET / 2;
-            int best = d;
-            if (dx == 0 && dz > 0) {
-                best = Math.min(best, Math.max(0, dz - APRON) + Math.max(0, Math.abs(x - mid) - half));
+        public int[] range(int x, int z) {
+            Ring ring = ring();
+            int i = (z + RING) * (side + 2 * RING) + x + RING;
+            return new int[] {ring.low[i], ring.high[i]};
+        }
+
+        /** 镇外 (x, z)（离镇边不过 {@link #RING} 格）铺不铺路面：城门外平台和引道。 */
+        public boolean paved(int x, int z) {
+            return apron(x, z) || ring().lead[(z + RING) * (side + 2 * RING) + x + RING];
+        }
+
+        private Ring ring() {
+            Ring cached = ranges;
+            if (cached == null) {
+                cached = buildRanges(this);
+                ranges = cached;
             }
-            if (dz == 0 && dx > 0) {
-                best = Math.min(best, Math.max(0, dx - APRON) + Math.max(0, Math.abs(z - mid) - half));
-            }
-            return best;
+            return cached;
+        }
+
+        /** 是不是城门外的平台（大街宽、{@link #APRON} 格长）。 */
+        public boolean apron(int x, int z) {
+            int d = outside(x, z);
+            boolean beyondX = x < 0 || x >= side;
+            boolean beyondZ = z < 0 || z >= side;
+            int across = Math.abs((beyondX ? z : x) - side / 2);
+            return d > 0 && d <= APRON && beyondX != beyondZ && across <= TownLayout.STREET / 2;
         }
 
         /** 离镇边几格（镇里为 0）。 */
@@ -186,7 +225,7 @@ public final class TownTerrace {
         List<Zone> zones = zones(plan).stream().map(box -> new Zone(box, y, y)).toList();
         int[] line = new int[side];
         Arrays.fill(line, y);
-        return new Ground(side, zones, line, line.clone(), new int[] {y}, 0, 0);
+        return new Ground(side, zones, lots(plan), line, line.clone(), new int[] {y}, 0, 0, List.of());
     }
 
     /** 按地形分台。heights 只在这里调，取样约 (side/{@link #SAMPLE_STEP}+1)² 个点。 */
@@ -271,8 +310,77 @@ public final class TownTerrace {
             zones.add(new Zone(boxes.get(k), level[k], raw[k]));
             levels.add(level[k]);
         }
-        return new Ground(side, zones, streets.northSouth(), streets.eastWest(), levels.stream().mapToInt(Integer::intValue).toArray(),
-                relief, wetCount);
+        int[] steps = levels.stream().mapToInt(Integer::intValue).toArray();
+        Ground bare = new Ground(side, zones, lots(plan), streets.northSouth(), streets.eastWest(), steps, relief, wetCount, List.of());
+        return new Ground(side, zones, lots(plan), streets.northSouth(), streets.eastWest(), steps, relief, wetCount, leads(bare, heights));
+    }
+
+    /** 城门朝哪边、往外第 depth 格、往旁边偏 across 格的那一格（相对坐标）。 */
+    static int[] beyond(int side, int gate, int depth, int across) {
+        int mid = side / 2 + across;
+        return switch (gate) {
+            case 0 -> new int[] {-depth, mid};
+            case 1 -> new int[] {side - 1 + depth, mid};
+            case 2 -> new int[] {mid, -depth};
+            default -> new int[] {mid, side - 1 + depth};
+        };
+    }
+
+    /**
+     * 四扇城门（西、东、北、南）的引道。落脚点在外圈边上：先试正前方，再往两旁一点点偏；末端和外头的自然地面差不过 1 格、
+     * 再往外 {@link #LEAD_LOOK} 格也一步步走得动、不落水的头一个就用，都不行取最好的。沿途的高从平台匀着升降到末端，
+     * 并夹在镇外坡的余量里，所以一步最多差 1。
+     */
+    static List<int[]> leads(Ground bare, Heights heights) {
+        int side = bare.side();
+        List<int[]> out = new ArrayList<>();
+        for (int gate = 0; gate < 4; gate++) {
+            int[] mouth = beyond(side, gate, APRON, 0);
+            int from = bare.at(mouth[0], mouth[1]);
+            int[] best = null;
+            int bestScore = Integer.MAX_VALUE;
+            for (int n = 0; n <= 2 * (side / 2 / LEAD_STEP) && bestScore > side / 2; n++) {
+                int swing = (n + 1) / 2 * LEAD_STEP * (n % 2 == 0 ? -1 : 1);
+                int[] land = beyond(side, gate, RING + 1, swing);
+                int[] natural = heights.at(land[0], land[1]);
+                int[] lead = lead(bare, gate, swing, from, natural[0]);
+                int score = 1000 * Math.max(0, Math.abs(lead[lead.length - 1] - natural[0]) - 1) + Math.abs(swing);
+                int last = natural[0];
+                for (int d = 1; d <= LEAD_LOOK && score < bestScore; d++) {
+                    score += natural[0] > natural[1] ? 600 : 0;
+                    land = beyond(side, gate, RING + 1 + d, swing);
+                    natural = heights.at(land[0], land[1]);
+                    score += 500 * Math.max(0, Math.abs(natural[0] - last) - 1);
+                    last = natural[0];
+                }
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = lead;
+                }
+            }
+            out.add(best);
+        }
+        return out;
+    }
+
+    /** 一条引道：从平台外沿到外圈边上偏 swing 格的地方，逐格的 x、z、高；to 是末端外头的自然地面。 */
+    private static int[] lead(Ground bare, int gate, int swing, int from, int to) {
+        int out = RING - APRON;
+        int length = Math.max(out, Math.abs(swing));
+        int rise = Math.clamp(to - from, -length, length);
+        int[] cells = new int[3 * length];
+        for (int i = 1; i <= length; i++) {
+            int[] at = beyond(bare.side(), gate, APRON + Math.round((float) out * i / length), Math.round((float) swing * i / length));
+            int[] range = bare.range(at[0], at[1]);
+            cells[3 * i - 3] = at[0];
+            cells[3 * i - 2] = at[1];
+            cells[3 * i - 1] = Math.clamp(from + Math.round((float) rise * i / length), range[0], range[1]);
+        }
+        return cells;
+    }
+
+    private static List<TownLayout.Box> lots(TownLayout.Plan plan) {
+        return plan.lots().stream().map(TownLayout.Lot::box).toList();
     }
 
     /** 两条大街逐格的高。 */
@@ -537,11 +645,12 @@ public final class TownTerrace {
         return out;
     }
 
-    /** 逐格地面高：先区，再大街，剩下的空地按四邻扩散取最近的。 */
+    /** 逐格地面高：先区，再大街，剩下的空地在它们之间做坡；最后屋占的地和大街不动，其余夹到相邻两格高差不过 {@link #STEP}。 */
     static int[] buildField(Ground ground) {
         int side = ground.side();
         int[] field = new int[side * side];
         boolean[] set = new boolean[side * side];
+        boolean[] fixed = new boolean[side * side];
         for (Zone zone : ground.zones()) {
             TownLayout.Box box = zone.box();
             for (int z = Math.max(0, box.z0()); z <= Math.min(side - 1, box.z1()); z++) {
@@ -551,12 +660,18 @@ public final class TownTerrace {
                 }
             }
         }
+        for (TownLayout.Box lot : ground.lots()) {
+            for (int z = Math.max(0, lot.z0()); z <= Math.min(side - 1, lot.z1()); z++) {
+                Arrays.fill(fixed, z * side + Math.max(0, lot.x0()), z * side + Math.min(side - 1, lot.x1()) + 1, true);
+            }
+        }
         int mid = side / 2;
         int half = TownLayout.STREET / 2;
         for (int t = 0; t < side; t++) {
             for (int u = mid - half; u <= mid + half; u++) {
                 field[t * side + u] = ground.northSouth[t];
                 set[t * side + u] = true;
+                fixed[t * side + u] = true;
             }
         }
         for (int t = 0; t < side; t++) {
@@ -566,32 +681,145 @@ public final class TownTerrace {
             for (int u = mid - half; u <= mid + half; u++) {
                 field[u * side + t] = ground.eastWest[t];
                 set[u * side + t] = true;
+                fixed[u * side + t] = true;
             }
         }
-        ArrayDeque<Integer> queue = new ArrayDeque<>();
+        // 空地：四周的区和街各放一道每格 1 格的坡过来，取最低、最高两道的中间。
+        int[][] open = cones(field, set, side, 1, true);
         for (int i = 0; i < field.length; i++) {
-            if (set[i]) {
-                queue.add(i);
+            if (!set[i]) {
+                field[i] = Math.floorDiv(open[0][i] + open[1][i], 2);
             }
         }
-        while (!queue.isEmpty()) {
-            int i = queue.poll();
-            int x = i % side;
-            int z = i / side;
-            int[][] next = {{x - 1, z}, {x + 1, z}, {x, z - 1}, {x, z + 1}};
-            for (int[] p : next) {
-                if (p[0] < 0 || p[1] < 0 || p[0] >= side || p[1] >= side) {
-                    continue;
-                }
-                int j = p[1] * side + p[0];
-                if (!set[j]) {
-                    set[j] = true;
-                    field[j] = field[i];
-                    queue.add(j);
-                }
+        // 夹高差：先把整片抹到相邻两格不过 STEP，再往屋占的地和大街上靠；本来就不过 STEP 的地方一格不变。
+        boolean[] every = new boolean[field.length];
+        Arrays.fill(every, true);
+        int[][] all = cones(field, every, side, STEP, false);
+        int[][] hard = cones(field, fixed, side, STEP, false);
+        for (int i = 0; i < field.length; i++) {
+            if (!fixed[i]) {
+                int[] bounds = bounds(hard, i);
+                field[i] = Math.clamp(Math.floorDiv(all[0][i] + all[1][i], 2), bounds[0], bounds[1]);
             }
         }
         return field;
+    }
+
+    /** 镇外一圈（含镇里）每格的最低、最高，和是不是引道。 */
+    private record Ring(int[] low, int[] high, boolean[] lead) { }
+
+    /**
+     * 镇外一圈每格的最低、最高：镇边每格、城门外平台和引道各放一道每格 1 格的坡，坡和坡打架的地方取中间，
+     * 平台和引道最后说了算。
+     */
+    private static Ring buildRanges(Ground ground) {
+        int side = ground.side();
+        int wide = side + 2 * RING;
+        int[] height = new int[wide * wide];
+        boolean[] edge = new boolean[wide * wide];
+        boolean[] gate = new boolean[wide * wide];
+        boolean[] lead = new boolean[wide * wide];
+        for (int z = -RING; z < side + RING; z++) {
+            for (int x = -RING; x < side + RING; x++) {
+                int i = (z + RING) * wide + x + RING;
+                boolean apron = ground.apron(x, z);
+                boolean rim = ground.outside(x, z) == 0 && (x == 0 || z == 0 || x == side - 1 || z == side - 1);
+                height[i] = ground.at(x, z);
+                gate[i] = apron || rim && ground.street(x, z);
+                edge[i] = rim || apron;
+            }
+        }
+        // 引道：先定中心线，再把两边各 LEAD_HALF 格取成中心线的坡的中间，整条铺面相邻两格都不过 1。
+        for (int[] cells : ground.leads) {
+            for (int n = 0; n < cells.length; n += 3) {
+                int i = (cells[n + 1] + RING) * wide + cells[n] + RING;
+                height[i] = cells[n + 2];
+                gate[i] = true;
+                lead[i] = true;
+            }
+        }
+        int[][] spine = cones(height, gate, wide, 1, true);
+        for (int[] cells : ground.leads) {
+            for (int n = 0; n < cells.length; n += 3) {
+                for (int dz = -LEAD_HALF; dz <= LEAD_HALF; dz++) {
+                    for (int dx = -LEAD_HALF; dx <= LEAD_HALF; dx++) {
+                        int x = cells[n] + dx;
+                        int z = cells[n + 1] + dz;
+                        int out = ground.outside(x, z);
+                        int i = (z + RING) * wide + x + RING;
+                        if (out == 0 || out > RING || gate[i]) {
+                            continue;
+                        }
+                        height[i] = Math.floorDiv(spine[0][i] + spine[1][i], 2);
+                        gate[i] = true;
+                        lead[i] = true;
+                    }
+                }
+            }
+        }
+        int[][] soft = cones(height, edge, wide, 1, true);
+        int[][] hard = cones(height, gate, wide, 1, true);
+        Ring out = new Ring(new int[wide * wide], new int[wide * wide], lead);
+        for (int i = 0; i < wide * wide; i++) {
+            int[] want = bounds(soft, i);
+            int[] must = bounds(hard, i);
+            out.low[i] = Math.clamp(want[0], must[0], must[1]);
+            out.high[i] = Math.clamp(want[1], must[0], must[1]);
+        }
+        return out;
+    }
+
+    /** 两道锥面在 i 处夹出的 {最低, 最高}；打架（最低的还高过最高的）就都取中间。 */
+    private static int[] bounds(int[][] cones, int i) {
+        int middle = Math.floorDiv(cones[0][i] + cones[1][i], 2);
+        return new int[] {Math.min(cones[0][i], middle), Math.max(cones[1][i], middle)};
+    }
+
+    /**
+     * 每个源格放一对锥面（每走一格放宽 run），逐格取 {各下锥面的最高, 各上锥面的最低}。diagonal 时斜走也算一格。
+     * 两个数组相邻两格都最多差 run。
+     */
+    private static int[][] cones(int[] height, boolean[] source, int wide, int run, boolean diagonal) {
+        int[] low = new int[height.length];
+        int[] high = new int[height.length];
+        for (int i = 0; i < height.length; i++) {
+            low[i] = source[i] ? -height[i] : FAR;
+            high[i] = source[i] ? height[i] : FAR;
+        }
+        spread(low, wide, run, diagonal);
+        spread(high, wide, run, diagonal);
+        for (int i = 0; i < low.length; i++) {
+            low[i] = -low[i];
+        }
+        return new int[][] {low, high};
+    }
+
+    /** 没有源格时的高（加多少坡都不会溢出）。 */
+    private static final int FAR = 1 << 20;
+
+    /** 就地算 min(v(s) + run × 距离)：正着扫一遍、倒着扫一遍。 */
+    private static void spread(int[] v, int wide, int run, boolean diagonal) {
+        int tall = v.length / wide;
+        for (int pass = 0; pass < 2; pass++) {
+            int back = pass == 0 ? -1 : 1;
+            for (int n = 0; n < v.length; n++) {
+                int i = pass == 0 ? n : v.length - 1 - n;
+                int x = i % wide;
+                int z = i / wide;
+                int best = v[i];
+                if (x + back >= 0 && x + back < wide) {
+                    best = Math.min(best, v[i + back] + run);
+                }
+                if (z + back >= 0 && z + back < tall) {
+                    for (int dx = diagonal ? -1 : 0; dx <= (diagonal ? 1 : 0); dx++) {
+                        if (x + dx >= 0 && x + dx < wide) {
+                            best = Math.min(best, v[i + back * wide + dx] + run);
+                        }
+                    }
+                }
+                v[i] = best;
+            }
+        }
     }
 
     /** 取样格上双线性插值。 */

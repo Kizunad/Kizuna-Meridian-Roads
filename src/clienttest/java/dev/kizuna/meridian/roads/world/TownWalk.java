@@ -160,6 +160,7 @@ final class TownWalk {
         // 四、地基：逐间查悬空、埋地；台面；残留的树。
         text.append(foundations(world, settlement));
         text.append(terraces(world, settlement, groundWaited));
+        text.append(entries(world, settlement));
         // 地基数字先落盘：后面拍照、走查等渲染可能超时。
         write(report, text.toString());
         if (!walk) {
@@ -350,6 +351,14 @@ final class TownWalk {
             int worst = 0;
             int walls = 0;
             int tallest = 0;
+            int wallTallest = 0;
+            int groundSteps = 0;
+            List<String> steepGround = new ArrayList<>();
+            int mid = b.minX() + b.getXSpan() / 2;
+            int midZ = b.minZ() + b.getZSpan() / 2;
+            int streetHalf = dev.kizuna.meridian.roads.town.TownLayout.STREET / 2;
+            int streetSteps = 0;
+            int streetTallest = 0;
             int logs = 0;
             int lava = 0;
             int leaves = 0;
@@ -370,10 +379,28 @@ final class TownWalk {
                         // 镇里台与台之间的台坎（orch 12-17 ②：每级不过 TownTerrace.STEP 格）。
                         int hx = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x + 1, z);
                         int hz = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z + 1);
-                        int step = Math.max(Math.abs(h - hx), Math.abs(h - hz));
-                        tallest = Math.max(tallest, step);
-                        if (step > dev.kizuna.meridian.roads.town.TownTerrace.STEP) {
-                            walls++;
+                        // 两个方向各算一处；一边在屋里（地基包围盒内）的算屋墙，不算地面台坎（orch 12-18 ①）。
+                        for (int[] next : new int[][] {{x + 1, z, hx}, {x, z + 1, hz}}) {
+                            int step = Math.abs(h - next[2]);
+                            // 十字大街：同一条街上相邻两格（横着、顺着都算）一步高过 1 格就走不顺（12-19 种子 17 被逐屋接坡抹歪过）。
+                            if (step > 1 && (Math.abs(x - mid) <= streetHalf && Math.abs(next[0] - mid) <= streetHalf
+                                    || Math.abs(z - midZ) <= streetHalf && Math.abs(next[1] - midZ) <= streetHalf)) {
+                                streetSteps++;
+                                streetTallest = Math.max(streetTallest, step);
+                            }
+                            if (step <= dev.kizuna.meridian.roads.town.TownTerrace.STEP) {
+                                continue;
+                            }
+                            if (inHouse(town, x, z) || inHouse(town, next[0], next[1])) {
+                                walls++;
+                                wallTallest = Math.max(wallTallest, step);
+                            } else {
+                                tallest = Math.max(tallest, step);
+                                if (steepGround.size() < 60) {
+                                    steepGround.add(String.format(Locale.ROOT, "%d,%d→%d,%d（%d→%d）", x, z, next[0], next[1], h, next[2]));
+                                }
+                                groundSteps++;
+                            }
                         }
                     }
                     if (level.getFluidState(pos.set(x, h - 1, z)).is(net.minecraft.tags.FluidTags.LAVA)) {
@@ -391,10 +418,13 @@ final class TownWalk {
                     }
                 }
             }
-            return String.format(Locale.ROOT, "台面：%d 级 %s（地面高=间数）；镇里一步高过 %d 格的 %d 处（最高一步 %d 格，含屋墙）；"
+            return String.format(Locale.ROOT, "台面：%d 级 %s（地面高=间数）；镇里地面一步高过 %d 格的 %d 处（最高一步 %d 格）%s；"
+                            + "挨着屋的（屋墙、屋基，不计）%d 处（最高 %d 格）；十字大街上一步高过 1 格的 %d 处（最高 %d 格）；"
                             + "镇外 %d 格接坡里一步高过 1 格的 %d 处（最陡一步 %d 格）；"
                             + "地面上露着的岩浆 %d 格；WH 整片清树%s，镇里和外圈残留原木 %d 格、天然树叶 %d 格%n",
-                    perLevel.size(), perLevel, dev.kizuna.meridian.roads.town.TownTerrace.STEP, walls, tallest, ring, cliffs, worst, lava,
+                    perLevel.size(), perLevel, dev.kizuna.meridian.roads.town.TownTerrace.STEP, groundSteps, tallest,
+                    steepGround.isEmpty() ? "" : "：" + String.join("；", steepGround), walls, wallTallest,
+                    streetSteps, streetTallest, ring, cliffs, worst, lava,
                     groundWaited >= BACKFILL_TIMEOUT ? "等超时了" : "做完了（等了 " + groundWaited + " 刻）", logs, leaves);
         });
     }
@@ -543,6 +573,164 @@ final class TownWalk {
             }
         }
         return RoadsClientTest.summary(ticks) + "，超 50 ms 的 " + over + " 刻（最长连着 " + longest + " 刻）";
+    }
+
+    static boolean inHouse(WildSettlement town, int x, int z) {
+        for (WildHouse house : town.houses()) {
+            var box = house.bounds();
+            if (x >= box.minX() && x <= box.maxX() && z >= box.minZ() && z <= box.maxZ()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 进镇的路从城门往外量多远。 */
+    static final int ENTRY_OUT = dev.kizuna.meridian.roads.town.TownTerrace.RING + 24;
+    /** 引道走到头再往外量几格自然地面。 */
+    static final int LEAD_LOOK = 8;
+    /** 城门往镇里量多远（看门口接缝）。 */
+    static final int ENTRY_IN = 10;
+
+    /**
+     * 进镇的路（orch 12-18 ②③）：每扇城门，接上的每条路从镇里 {@link #ENTRY_IN} 格经城门往外走 {@link #ENTRY_OUT} 格，
+     * 逐格量脚下高（下半砖、台阶算半格），一步高过 1 格的算走不上；每扇城门的引道另走一遍。
+     * 引道走到水边就算到头（orch 12-20：门外是海不填、不搭桥），「引道末端邻水」单列，不计进走不上。
+     * 另把城门前后各 12 格的路面方块按段列出来，看材质接不接得上。
+     */
+    static String entries(TestSingleplayerContext world, WildSettlement town) {
+        return world.getServer().computeOnServer(server -> {
+            ServerLevel level = server.overworld();
+            StringBuilder out = new StringBuilder("进镇的路（每步高过 1 格算走不上；下半砖、台阶算半格）：\n");
+            double cx = town.center().getX() + 0.5;
+            double cz = town.center().getZ() + 0.5;
+            for (BlockPos gate : town.gates()) {
+                double gx = gate.getX() + 0.5;
+                double gz = gate.getZ() + 0.5;
+                double inX = cx - gx;
+                double inZ = cz - gz;
+                double length = Math.hypot(inX, inZ);
+                double[] inside = {gx + inX / length * ENTRY_IN, gz + inZ / length * ENTRY_IN};
+                List<List<double[]>> ways = new ArrayList<>();
+                List<String> names = new ArrayList<>();
+                for (Route route : Roads.current().routes()) {
+                    if (route.failed()) {
+                        continue;
+                    }
+                    List<int[]> points = new ArrayList<>(route.points());
+                    if (Math.hypot(points.getLast()[0] - gate.getX(), points.getLast()[1] - gate.getZ()) <= 6) {
+                        java.util.Collections.reverse(points);
+                    } else if (Math.hypot(points.getFirst()[0] - gate.getX(), points.getFirst()[1] - gate.getZ()) > 6) {
+                        continue;
+                    }
+                    List<double[]> way = new ArrayList<>();
+                    way.add(inside);
+                    way.add(new double[] {gx, gz});
+                    double left = ENTRY_OUT;
+                    double[] last = {gx, gz};
+                    for (int[] p : points) {
+                        double[] next = {p[0] + 0.5, p[1] + 0.5};
+                        double d = Math.hypot(next[0] - last[0], next[1] - last[1]);
+                        if (d >= left) {
+                            way.add(new double[] {last[0] + (next[0] - last[0]) * left / d, last[1] + (next[1] - last[1]) * left / d});
+                            break;
+                        }
+                        way.add(next);
+                        left -= d;
+                        last = next;
+                    }
+                    ways.add(way);
+                    names.add("路 " + route.id() + "（" + route.kind + "）");
+                }
+                boolean road = !ways.isEmpty();
+                // 引道（orch 12-19）：每扇城门都量，走到头再往外走 LEAD_LOOK 格自然地面。
+                var leads = TestTown.LEADS.getOrDefault(town.id(), List.of());
+                int index = town.gates().indexOf(gate);
+                if (index < leads.size()) {
+                    List<double[]> way = new ArrayList<>(List.of(inside, new double[] {gx, gz}));
+                    leads.get(index).forEach(cell -> way.add(new double[] {cell.getX() + 0.5, cell.getZ() + 0.5}));
+                    double[] end = way.getLast();
+                    double outX = Math.abs(inX) > Math.abs(inZ) ? -Math.signum(inX) : 0;
+                    double outZ = outX == 0 ? -Math.signum(inZ) : 0;
+                    way.add(new double[] {end[0] + outX * LEAD_LOOK, end[1] + outZ * LEAD_LOOK});
+                    ways.add(way);
+                    names.add((road ? "引道（另有路接）" : "引道（没路接）") + leads.get(index).size() + " 格");
+                } else {
+                    ways.add(List.of(inside, new double[] {gx, gz}, new double[] {gx - inX / length * ENTRY_OUT, gz - inZ / length * ENTRY_OUT}));
+                    names.add("没有引道，顺出城方向直走");
+                }
+                for (int w = 0; w < ways.size(); w++) {
+                    out.append("  城门 ").append(gate.toShortString()).append("，").append(names.get(w)).append("：")
+                            .append(walkCells(level, ways.get(w), gate, names.get(w).startsWith("引道"))).append('\n');
+                }
+            }
+            return out.toString();
+        });
+    }
+
+    /** lead 为真时走到水边就停，水边坐标单列。沿折线逐格（去重）量脚下高：报走不上的步数、最高一步、前几处坐标，城门前后的路面方块分段。 */
+    static String walkCells(ServerLevel level, List<double[]> way, BlockPos gate, boolean lead) {
+        List<int[]> cells = new ArrayList<>();
+        for (double[] p : resample(way, 0.25)) {
+            int x = (int) Math.floor(p[0]);
+            int z = (int) Math.floor(p[1]);
+            if (cells.isEmpty() || cells.getLast()[0] != x || cells.getLast()[1] != z) {
+                cells.add(new int[] {x, z});
+            }
+        }
+        int bad = 0;
+        double steepest = 0;
+        List<String> where = new ArrayList<>();
+        StringBuilder blocks = new StringBuilder();
+        String run = null;
+        int runCount = 0;
+        double prev = Double.NaN;
+        String shore = "";
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int[] c : cells) {
+            int y = Paver.ground(level, c[0], c[1]);
+            BlockState top = level.getBlockState(pos.set(c[0], y + 1, c[1]));
+            BlockState state = level.getBlockState(pos.set(c[0], y, c[1]));
+            if (lead && !top.getFluidState().isEmpty()) {
+                shore = String.format(Locale.ROOT, "；引道末端邻水，水从 %d,%d 起", c[0], c[1]);
+                break;
+            }
+            double feet = y + 1;
+            String name = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+            if (top.getBlock() instanceof net.minecraft.world.level.block.SlabBlock
+                    || top.getBlock() instanceof net.minecraft.world.level.block.StairBlock) {
+                feet += 0.5;
+                name += "+" + net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(top.getBlock()).getPath();
+            }
+            if (!Double.isNaN(prev)) {
+                double step = Math.abs(feet - prev);
+                steepest = Math.max(steepest, step);
+                if (step > 1) {
+                    bad++;
+                    if (where.size() < 12) {
+                        where.add(String.format(Locale.ROOT, "%d,%d（%.1f→%.1f）", c[0], c[1], prev, feet));
+                    }
+                }
+            }
+            prev = feet;
+            if (Math.abs(c[0] - gate.getX()) <= 12 && Math.abs(c[1] - gate.getZ()) <= 12) {
+                String key = name + "@" + (int) Math.floor(feet * 2) / 2.0;
+                if (key.equals(run)) {
+                    runCount++;
+                } else {
+                    if (run != null) {
+                        blocks.append(run).append('×').append(runCount).append(' ');
+                    }
+                    run = key;
+                    runCount = 1;
+                }
+            }
+        }
+        if (run != null) {
+            blocks.append(run).append('×').append(runCount);
+        }
+        return String.format(Locale.ROOT, "%d 格，走不上的 %d 步（最高一步 %.1f 格）%s%s；城门前后路面（镇里→镇外）：%s", cells.size(), bad, steepest,
+                where.isEmpty() ? "" : "：" + String.join("；", where), shore, blocks);
     }
 
     static void write(String name, String text) {
