@@ -114,20 +114,6 @@ public final class RoadsClientTest implements FabricClientGameTest {
             });
             BlockPos spawn = host.computeOnServer(server -> server.overworld().getRespawnData().globalPos().pos());
             report.append("出生点 ").append(spawn.toShortString()).append('\n');
-            if (ROUND.startsWith("townapproach")) {
-                // 开路、不开路走近原型镇的刻耗时对照，见 TownWalk.approach。
-                report.append(TownWalk.approach(context, world, SEED, DISABLED));
-                write("roads-client-" + ROUND + ".txt", report.toString());
-                write("roads-client-results.txt", "success=true\n" + report);
-                return;
-            }
-            if (ROUND.startsWith("townwalk") || ROUND.startsWith("townground")) {
-                // 空壳镇走查（townground 只看场地不走）：要 -ProadsTownWalk 把 gametest 的原型镇装进来，见 TownWalk。
-                report.append(TownWalk.run(context, world, SEED, ROUND.startsWith("townwalk"), "roads-client-" + ROUND + ".txt"));
-                write("roads-client-" + ROUND + ".txt", report.toString());
-                write("roads-client-results.txt", "success=true\n" + report);
-                return;
-            }
             if (ROUND.startsWith("keepout")) {
                 report.append(waitPlanning(context, world, "出生点"));
                 report.append(keepoutShots(context, world));

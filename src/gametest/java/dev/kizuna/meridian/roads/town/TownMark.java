@@ -19,10 +19,10 @@ public final class TownMark extends StructurePiece {
     private final BlockPos origin;
     private final int side;
 
-    /** origin 的 y 是镇心十字口的地面高；包围盒从最低一级台面下 4 格到最高一级上 12 格。 */
-    TownMark(BlockPos origin, int side, int lowest, int highest) {
-        super(TestTown.MARK, 0, new BoundingBox(origin.getX(), lowest - 4, origin.getZ(),
-                origin.getX() + side - 1, highest + 12, origin.getZ() + side - 1));
+    /** origin 的 y 是镇心的地面高；包围盒从它下面 4 格到上面 12 格。 */
+    TownMark(BlockPos origin, int side) {
+        super(TestTown.MARK, 0, new BoundingBox(origin.getX(), origin.getY() - 4, origin.getZ(),
+                origin.getX() + side - 1, origin.getY() + 12, origin.getZ() + side - 1));
         this.origin = origin;
         this.side = side;
     }

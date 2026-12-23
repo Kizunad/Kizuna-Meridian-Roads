@@ -35,7 +35,7 @@ import org.slf4j.LoggerFactory;
  *       镇落到外圈，照样是官道端点；已规划区域的老路一条不改；推算出的镇报给剧情，榜文上听说得到；</li>
  *   <li>新世界开服时，镇的候选点全部在载入时就定成能落。</li>
  * </ol>
- * 独占一个环境：第一条要临时撤掉原型镇的登记，第二条要临时作废种子 20261203 的镇址，别的用例同时在算会被搅。
+ * 独占一个环境：第一条要临时撤掉测试镇的登记，第二条要临时作废种子 20261203 的镇址，别的用例同时在算会被搅。
  */
 public final class LegacyGameTest {
     private static final Logger LOGGER = LoggerFactory.getLogger("meridian_roads");
