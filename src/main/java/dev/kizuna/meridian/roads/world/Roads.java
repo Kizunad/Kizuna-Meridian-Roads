@@ -345,6 +345,11 @@ public final class Roads {
         return level;
     }
 
+    /** 在规划线程上推算，结果交回服务端主线程。 */
+    <T> CompletableFuture<T> forecasting(java.util.function.Supplier<T> work) {
+        return CompletableFuture.supplyAsync(work, pool).whenCompleteAsync((done, error) -> { }, level.getServer());
+    }
+
     /** 所有收进索引的路（调试命令用）。 */
     public List<Route> routes() {
         return index.all().stream().map(RoadIndex.Entry::route).toList();

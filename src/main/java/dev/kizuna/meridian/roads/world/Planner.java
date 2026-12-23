@@ -68,7 +68,7 @@ final class Planner {
     /** 障碍分桶的边长（格）。 */
     private static final int BUCKET = 64;
     /** 聚落的建筑最远伸出起点区块所在区域多少格（原版村庄拼装半径 80 格以内，柴家村、驿站更小）。 */
-    private static final int SPILL = 128;
+    static final int SPILL = 128;
     /** 桶里收进离桶这么近的建筑（比寻路让出的余地宽）。 */
     private static final int BUCKET_MARGIN = 8;
 

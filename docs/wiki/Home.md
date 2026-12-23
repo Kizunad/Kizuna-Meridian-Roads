@@ -30,3 +30,7 @@
 
 - `nearest(level, pos, radius, reach)`：离某处最近的一段已铺好的路，带沿路的点和两头的地名。没铺的、过水的地方断开。
 - `onRoad(level, pos)`：这一格在不在路面上。剧情的 `FamePlaces.onRoad` 问的也是它。
+
+`dev.kizuna.meridian.roads.api.RoadPosts`，只读，在服务端主线程调，不载入区块：
+
+- `near(level, pos, radius)`：半径内的饮马驿站，由近及远，带编号、路牌上的名字和中心（只认横竖）。还没生成的也算，用的是铺路的推算；头一回问到的区域要在后台算，结果以 `CompletableFuture` 交回主线程。半径最多 4096 格。
