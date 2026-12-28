@@ -36,11 +36,21 @@ public final class RoadIndex {
             return false;
         }
         if (!route.failed()) {
-            for (long chunk : route.chunks()) {
+            for (long chunk : route.allChunks()) {
                 byChunk.computeIfAbsent(chunk, unused -> new CopyOnWriteArrayList<>()).add(entry);
             }
         }
         return true;
+    }
+
+    /** 老存档的路后来才配上桥：引道占的区块也收进来。 */
+    void extend(Entry entry) {
+        for (long chunk : entry.route().allChunks()) {
+            List<Entry> here = byChunk.computeIfAbsent(chunk, unused -> new CopyOnWriteArrayList<>());
+            if (!here.contains(entry)) {
+                here.add(entry);
+            }
+        }
     }
 
     /** 这份存档（一块区域或江湖那一份）已经整份收进来了。 */

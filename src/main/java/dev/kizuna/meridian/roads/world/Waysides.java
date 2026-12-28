@@ -2,6 +2,7 @@ package dev.kizuna.meridian.roads.world;
 
 import dev.kizuna.meridian.roads.plan.Raster;
 import dev.kizuna.meridian.roads.plan.Smoother;
+import dev.kizuna.meridian.roads.plan.Stretches;
 import dev.kizuna.meridian.roads.plan.Wording;
 import java.util.ArrayList;
 import java.util.List;
@@ -77,6 +78,14 @@ public final class Waysides {
         signs.add(fork(points.reversed(), route, route.from, points.getFirst(), length, variant + 1));
         if (route.kind == dev.kizuna.meridian.roads.plan.RoadKind.TRUNK) {
             signs.addAll(miles(route, points, length, variant));
+        }
+        if (!route.spans().isEmpty()) {
+            // 原路让给桥的那几段不铺了，牌也不立。
+            double[] along = Stretches.along(points);
+            signs.removeIf(sign -> {
+                int at = Stretches.closest(points, sign.readerX() + 0.5, sign.readerZ() + 0.5, 1, i -> true);
+                return at >= 0 && route.yielded((float) along[at]);
+            });
         }
         return signs;
     }

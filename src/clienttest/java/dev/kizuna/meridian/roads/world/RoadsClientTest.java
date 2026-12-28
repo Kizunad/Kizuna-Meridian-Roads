@@ -122,6 +122,14 @@ public final class RoadsClientTest implements FabricClientGameTest {
                 return;
             }
 
+            if (ROUND.startsWith("bridge")) {
+                String shot = BridgeShots.run(context, world);
+                report.append(shot);
+                write("roads-client-" + ROUND + ".txt", report.toString());
+                write("roads-client-results.txt", "success=" + !shot.contains("没成") + "\n" + report);
+                return;
+            }
+
             // 一、规划：玩家站在出生点，等出生点四周的区域在后台规划完；量规划期间的刻耗时和区块数。
             if (!DISABLED) {
                 report.append(waitPlanning(context, world, "出生点"));

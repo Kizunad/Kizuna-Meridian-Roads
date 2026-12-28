@@ -39,8 +39,13 @@ public final class RoadStats {
     public final List<Slice> slowSlices = new CopyOnWriteArrayList<>();
     private static final int SLOW_KEPT = 32;
 
-    /** 补铺的一份：哪条路、哪块区块、在做哪一段，墙钟和主线程 CPU 各多久。 */
-    public record Slice(String route, int chunkX, int chunkZ, String stage, long nanos, long cpuNanos) { }
+    /** 放好的桥（含码头）座数、因为桥位上有别的东西没放的座数。 */
+    public final AtomicLong bridgeNanos = new AtomicLong();
+    public final AtomicLong bridgesBuilt = new AtomicLong();
+    public final AtomicLong bridgesRefused = new AtomicLong();
+
+    /** 补铺的一份：哪件活（路编号加区块或桥）、在做哪一段，墙钟和主线程 CPU 各多久。 */
+    public record Slice(String work, String stage, long nanos, long cpuNanos) { }
 
     /** 墙钟超出预算的补铺刻，只留头 {@link #SLOW_KEPT} 刻。 */
     public final List<OverTick> overTicks = new CopyOnWriteArrayList<>();
@@ -55,7 +60,7 @@ public final class RoadStats {
     static long preload() {
         long started = System.nanoTime();
         RoadStats scratch = new RoadStats();
-        scratch.slowSlice(new Slice("", 0, 0, Paver.Job.stageName(0), 0, 0));
+        scratch.slowSlice(new Slice("", Paver.Job.stageName(0), 0, 0));
         scratch.backfillTick(Backfill.BUDGET_NANOS + 1, 0, 0, 0, "", 0);
         return System.nanoTime() - started;
     }

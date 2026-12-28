@@ -10,12 +10,14 @@ import dev.kizuna.meridian.wildhouses.api.WildSettlements;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelHeightAccessor;
@@ -48,6 +50,14 @@ public final class Forecast {
             WildSettlements.CHAIJIA_VILLAGE);
     static final ResourceKey<StructureSet> POSTS = ResourceKey.create(Registries.STRUCTURE_SET,
             WildSettlements.YINMA_POST);
+    /**
+     * 路和桥整片绕开的结构集（Forge 的陨坑这类：不接路，占地却大，路铺到边上会断）。
+     * 别的仓要路绕开自己的结构，往标签 {@code data/meridian_roads/tags/worldgen/structure_set/avoid.json} 里添一行就行。
+     */
+    static final TagKey<StructureSet> AVOID = TagKey.create(Registries.STRUCTURE_SET,
+            Identifier.fromNamespaceAndPath("meridian_roads", "avoid"));
+    /** 绕开时在结构占地外再让出这么多格（四周接坡的那一圈）。 */
+    static final int AVOID_MARGIN = 6;
     /** 驿站官道口在占地外几格。 */
     private static final int POST_MOUTH = 2;
     /** 驿站占地两头为官道口开的缺口：深几格，官道线两侧各宽几格。 */
@@ -109,7 +119,29 @@ public final class Forecast {
         return found;
     }
 
+    /** 标签 {@link #AVOID} 里的结构集；装着的模组都没有时为空。 */
+    static List<Holder<StructureSet>> avoidSets(Sources sources) {
+        return sources.registries().lookupOrThrow(Registries.STRUCTURE_SET).get(AVOID)
+                .map(tagged -> tagged.stream().toList()).orElse(List.of());
+    }
+
+    /** 区域里起点区块落在里头、路要绕开的结构占地（连外圈）。 */
+    static List<Rect> avoided(Sources sources, int regionX, int regionZ, List<Holder<StructureSet>> sets) {
+        List<Rect> found = new ArrayList<>();
+        for (Holder<StructureSet> set : sets) {
+            scan(sources, set, regionX, regionZ, (start, cell) -> found.add(rect(start.getBoundingBox()).inflate(AVOID_MARGIN)));
+        }
+        return found;
+    }
+
     private static void scan(Sources sources, Holder<StructureSet> set, int regionX, int regionZ, List<Settlement> found) {
+        scan(sources, set, regionX, regionZ,
+                (start, cell) -> describe(start, start.getChunkPos(), cell, sources.seed()).ifPresent(found::add));
+    }
+
+    /** 一个结构集在这块区域里长出来的每一座，连它的结构格子坐标。 */
+    private static void scan(Sources sources, Holder<StructureSet> set, int regionX, int regionZ,
+                             BiConsumer<StructureStart, int[]> found) {
         int fromX = regionX * REGION_CHUNKS;
         int fromZ = regionZ * REGION_CHUNKS;
         if (set.value().placement() instanceof SitePlacement sites) {
@@ -118,8 +150,7 @@ public final class Forecast {
                 boolean inside = chunk.x() >= fromX && chunk.x() < fromX + REGION_CHUNKS
                         && chunk.z() >= fromZ && chunk.z() < fromZ + REGION_CHUNKS;
                 if (inside && sites.isStructureChunk(sources.structures(), chunk.x(), chunk.z())) {
-                    start(sources, set.value(), chunk).flatMap(start -> describe(start, chunk, new int[] {chunk.x(), chunk.z()},
-                            sources.seed())).ifPresent(found::add);
+                    start(sources, set.value(), chunk).ifPresent(start -> found.accept(start, new int[] {chunk.x(), chunk.z()}));
                 }
             }
             return;
@@ -136,8 +167,7 @@ public final class Forecast {
                 if (inside && spread.isStructureChunk(sources.structures(), chunk.x(), chunk.z())) {
                     int x = cellX;
                     int z = cellZ;
-                    start(sources, set.value(), chunk).flatMap(start -> describe(start, chunk, new int[] {x, z}, sources.seed()))
-                            .ifPresent(found::add);
+                    start(sources, set.value(), chunk).ifPresent(start -> found.accept(start, new int[] {x, z}));
                 }
             }
         }

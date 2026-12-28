@@ -24,14 +24,33 @@ final class Backfill {
     /** 补铺不通知邻格重算形状（路面、半砖、清树都不需要），省掉连锁更新。 */
     static final int FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
 
-    private final Deque<Paver.Job> queue = new ArrayDeque<>();
+    /** 排在补铺里的一件活：一条路在一块区块里的路面，或一座桥。 */
+    interface Work {
+        String name();
+
+        Route route();
+
+        /** 下一份属于哪一段（按段估耗时）。 */
+        int stage();
+
+        /** 要写的区块都还载入着。 */
+        boolean loaded(ServerLevel level);
+
+        /** 做一份；整件做完返回 true。 */
+        boolean step(ServerLevel level);
+
+        /** 做完记账；存档有变化返回 true。 */
+        boolean finished(RoadStats stats);
+    }
+
+    private final Deque<Work> queue = new ArrayDeque<>();
     private final Set<String> queued = new HashSet<>();
     private final RoadStats stats;
     /**
      * 下一份的估计耗时，量地面、铺路面、立牌、落路亭各记各的：取最近几份里慢的那份（慢慢衰减的最大值），不取平均。
      * 合在一起记的话，上百格便宜的活会把估计磨得很小，接着一份重的就顶出预算。开头按半刻预算估。
      */
-    private final double[] estimates = new double[Paver.Job.STAGES];
+    private final double[] estimates = new double[Paver.Job.STAGES + BridgeJob.STAGES];
 
     Backfill(RoadStats stats) {
         this.stats = stats;
@@ -42,6 +61,17 @@ final class Backfill {
         if (!entry.route().paved.contains(chunk) && queued.add(entry.route().id + "@" + chunk)) {
             queue.add(new Paver.Job(entry.route(), chunk));
         }
+    }
+
+    /** 排一座桥；桥位的区块已经全载入才排。 */
+    void offer(String key, java.util.function.Supplier<BridgeJob> job) {
+        if (queued.add(key)) {
+            queue.add(job.get());
+        }
+    }
+
+    boolean queued(String key) {
+        return queued.contains(key);
     }
 
     int pending() {
@@ -62,7 +92,7 @@ final class Backfill {
         long cpuMark = cpuStarted;
         while (!queue.isEmpty()) {
             long iterStarted = System.nanoTime();
-            Paver.Job job = queue.peek();
+            Work job = queue.peek();
             int stage = job.stage();
             if (iterStarted - started + estimates[stage] > PLAN_NANOS) {
                 if (slices == 0) {
@@ -72,18 +102,16 @@ final class Backfill {
                 }
                 break;
             }
-            long chunk = job.chunk;
-            if (level.getChunkSource().getChunkNow(chunk(chunk, true), chunk(chunk, false)) == null) {
+            if (!job.loaded(level)) {
                 // 区块卸了：丢掉，下次载入时再排上。
                 finish(job);
                 continue;
             }
-            boolean done = job.step(level, FLAGS, Paver.SLICE);
+            boolean done = job.step(level);
             if (done) {
                 finish(job);
-                if (job.route.paved.add(chunk)) {
-                    stats.backfilledChunks.incrementAndGet();
-                    RoadIndex.Entry entry = index.byId(job.route.id);
+                if (job.finished(stats)) {
+                    RoadIndex.Entry entry = index.byId(job.route().id);
                     if (entry != null) {
                         entry.owner().setDirty();
                     }
@@ -102,8 +130,7 @@ final class Backfill {
             }
             if (took > SLOW_SLICE_NANOS || tookCpu > SLOW_SLICE_NANOS) {
                 // 慢的一份记下墙钟和 CPU：墙钟高 CPU 低是被别的进程、GC 抢了；CPU 也高才是这一份自己重。
-                stats.slowSlice(new RoadStats.Slice(job.route.id, chunk(chunk, true), chunk(chunk, false),
-                        Paver.Job.stageName(stage), took, tookCpu));
+                stats.slowSlice(new RoadStats.Slice(job.name(), Paver.Job.stageName(stage), took, tookCpu));
             }
             estimates[stage] = Math.max(took, DECAY * estimates[stage]);
         }
@@ -111,12 +138,8 @@ final class Backfill {
                 Paver.Job.stageName(worstStage), worst);
     }
 
-    private void finish(Paver.Job job) {
+    private void finish(Work job) {
         queue.poll();
-        queued.remove(job.route.id + "@" + job.chunk);
-    }
-
-    private static int chunk(long packed, boolean x) {
-        return x ? (int) packed : (int) (packed >>> 32);
+        queued.remove(job.name());
     }
 }

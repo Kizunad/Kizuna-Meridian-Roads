@@ -35,6 +35,11 @@ public final class Router {
                           double corridor, double greed, int margin, boolean dense) {
         public static final Options DEFAULT = new Options(29, 8, 0.6, 3, 150_000, 1.6, 1.5, 0, false);
 
+        /** 水面再宽也走得过去的找法：架桥过不去、要靠摆渡的路用。 */
+        public Options withSpan(int maxSpan) {
+            return new Options(maxSpan, waterCost, turnCost, clearance, maxExpanded, corridor, greed, margin, dense);
+        }
+
         public Options withGreed(double greed) {
             return new Options(maxSpan, waterCost, turnCost, clearance, maxExpanded, corridor, greed, margin, dense);
         }
@@ -56,8 +61,9 @@ public final class Router {
      * @param reason   成功是 ok，否则是失败原因
      * @param expanded 展开了多少个状态
      * @param samples  问了多少列地形
+     * @param wide     走不通时，因为水太宽拦下多少步
      */
-    public record Result(List<int[]> path, String reason, int expanded, int samples, double cost) {
+    public record Result(List<int[]> path, String reason, int expanded, int samples, double cost, int wide) {
         public boolean ok() {
             return !path.isEmpty();
         }
@@ -157,10 +163,10 @@ public final class Router {
             int x = gx * GRID;
             int z = gz * GRID;
             if (inside(goalCells, x, z)) {
-                return new Result(trace(store, id, starts, goals), "ok", expanded, columns.size(), store.cost[id]);
+                return new Result(trace(store, id, starts, goals), "ok", expanded, columns.size(), store.cost[id], 0);
             }
             if (++expanded > options.maxExpanded()) {
-                return new Result(List.of(), "寻路超限（展开 " + expanded + " 个状态）", expanded, columns.size(), 0);
+                return new Result(List.of(), "寻路超限（展开 " + expanded + " 个状态）", expanded, columns.size(), 0, 0);
             }
             int[] here = column(gx, gz);
             for (int dir = 0; dir < 8; dir++) {
@@ -214,7 +220,7 @@ public final class Router {
             }
         }
         return new Result(List.of(), "无路可走（拦住的步数：坡太陡 " + steep + "、水太宽 " + wide + "、被聚落挡住 " + houses
-                + "、绕得太远 " + outside + "）", expanded, columns.size(), 0);
+                + "、绕得太远 " + outside + "）", expanded, columns.size(), 0, wide);
     }
 
     /** 问过的地形列数（量耗时用）。 */
@@ -284,7 +290,8 @@ public final class Router {
     }
 
     private static long key(int gx, int gz, int run) {
-        return ((long) (gx + OFFSET) << 28) | ((long) (gz + OFFSET) << 4) | run;
+        // 过水格数占低 6 位（摆渡最宽 160 格，40 个格点）。
+        return ((long) (gx + OFFSET) << 30) | ((long) (gz + OFFSET) << 6) | run;
     }
 
     /** 从目标倒推回起点；两头各收进起点、目标矩形里最近的那一格。 */

@@ -64,8 +64,17 @@ public final class RoadsCommand {
         long paved = route.chunks().stream().filter(route.paved::contains).count();
         return "· " + kind + " " + ends + "：" + Math.round(route.length()) + " 格，" + route.state() + "（" + paved + "/" + total
                 + " 块），离这 " + Math.round(distance(route, px, pz)) + " 格" + (route.crossingCount() > 0
-                ? "，过水 " + route.crossingCount() + " 处" : "") + (route.pavilion.isPresent() ? "，有路亭" : "")
+                ? "，过水 " + route.crossingCount() + " 处" : "") + bridges(route) + (route.pavilion.isPresent() ? "，有路亭" : "")
                 + "  [" + route.id + "]";
+    }
+
+    private static String bridges(Route route) {
+        if (route.spans().isEmpty()) {
+            return "";
+        }
+        long built = route.spans().stream().filter(span -> span.state == Route.Span.BUILT).count();
+        long refused = route.spans().stream().filter(span -> span.state == Route.Span.REFUSED).count();
+        return "，桥 " + built + "/" + route.spans().size() + (refused > 0 ? "（" + refused + " 座没放）" : "");
     }
 
     /** 离折线上最近一点的水平距离；没修成的路按起头那处算。 */

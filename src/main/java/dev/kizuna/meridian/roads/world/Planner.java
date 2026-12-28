@@ -1,5 +1,8 @@
 package dev.kizuna.meridian.roads.world;
 
+import dev.kizuna.meridian.roads.plan.Bridge;
+import dev.kizuna.meridian.roads.plan.BridgePlanner;
+import dev.kizuna.meridian.roads.plan.BridgeStyle;
 import dev.kizuna.meridian.roads.plan.Network;
 import dev.kizuna.meridian.roads.plan.Raster;
 import dev.kizuna.meridian.roads.plan.Rect;
@@ -19,8 +22,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Supplier;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.StructureSet;
 
 /**
  * 规划（后台线程，只问生成器）：一块区域里的聚落连成路网，逐条寻路，算出折线、过水段和半道路亭。
@@ -74,6 +79,9 @@ final class Planner {
 
     private final Map<Long, CompletableFuture<List<Settlement>>> villageForecasts = new ConcurrentHashMap<>();
     private final Map<Long, CompletableFuture<List<Settlement>>> postForecasts = new ConcurrentHashMap<>();
+    /** 路要整片绕开的结构集，和按区域推算出的占地。 */
+    private final List<Holder<StructureSet>> avoid;
+    private final Map<Long, List<Rect>> avoided = new ConcurrentHashMap<>();
     /** 问过的地形列，各条路共用。 */
     private final GeneratorTerrain.Cache terrain;
     /** 按 {@link #BUCKET} 格分桶的建筑：寻路走到哪个桶才推算那一带的聚落（只推算路真正经过的区域）。 */
@@ -81,13 +89,14 @@ final class Planner {
     private final Map<String, Route> memo = new ConcurrentHashMap<>();
 
     Planner(Forecast.Sources sources, RoadStats stats) {
-        this(sources, stats, new GeneratorTerrain.Cache());
+        this(sources, stats, new GeneratorTerrain.Cache(), Forecast.avoidSets(sources));
     }
 
-    private Planner(Forecast.Sources sources, RoadStats stats, GeneratorTerrain.Cache terrain) {
+    private Planner(Forecast.Sources sources, RoadStats stats, GeneratorTerrain.Cache terrain, List<Holder<StructureSet>> avoid) {
         this.sources = sources;
         this.stats = stats;
         this.terrain = terrain;
+        this.avoid = avoid;
     }
 
     /**
@@ -95,7 +104,12 @@ final class Planner {
      * 谁先算都一样）。测试查重算稳定用：查的是寻路和连法。
      */
     Planner sharingForecasts(RoadStats otherStats) {
-        Planner other = new Planner(sources, otherStats, terrain);
+        return sharingForecasts(otherStats, avoid);
+    }
+
+    /** 同上，换一份要绕开的结构集（测试里比绕和不绕）。 */
+    Planner sharingForecasts(RoadStats otherStats, List<Holder<StructureSet>> otherAvoid) {
+        Planner other = new Planner(sources, otherStats, terrain, otherAvoid);
         other.villageForecasts.putAll(villageForecasts);
         other.postForecasts.putAll(postForecasts);
         return other;
@@ -236,7 +250,32 @@ final class Planner {
         return around(regionX, regionZ, 1, 2);
     }
 
-    /** 可能挡住 (x, z) 的建筑：所在桶里的；第一次问到这个桶才推算它附近的区域。 */
+    /** 一块区域里路要绕开的占地；寻路走到那一带才推算，不存档。 */
+    List<Rect> avoided(int regionX, int regionZ) {
+        if (avoid.isEmpty()) {
+            return List.of();
+        }
+        long key = Forecast.region(regionX, regionZ);
+        List<Rect> known = avoided.get(key);
+        if (known != null) {
+            return known;
+        }
+        // 推算在 map 的锁外面做；两个线程撞上了各算一遍，结果一样，留先到的。
+        long started = System.nanoTime();
+        List<Rect> found = List.copyOf(Forecast.avoided(sources, regionX, regionZ, avoid));
+        List<Rect> first = avoided.putIfAbsent(key, found);
+        if (first != null) {
+            return first;
+        }
+        long nanos = System.nanoTime() - started;
+        stats.forecastNanos.addAndGet(nanos);
+        if (!found.isEmpty()) {
+            Roads.LOGGER.info("铺路推算：区域 {},{} 要绕开的占地 {} 处 {}，{} ms", regionX, regionZ, found.size(), found, nanos / 1_000_000);
+        }
+        return found;
+    }
+
+    /** 可能挡住 (x, z) 的建筑和要绕开的占地：所在桶里的；第一次问到这个桶才推算它附近的区域。 */
     List<Rect> buildingsNear(int x, int z) {
         long key = Forecast.region(Math.floorDiv(x, BUCKET), Math.floorDiv(z, BUCKET));
         return buckets.computeIfAbsent(key, unused -> {
@@ -253,6 +292,7 @@ final class Planner {
                             }
                         }
                     }
+                    avoided(rx, rz).stream().filter(cell::intersects).forEach(found::add);
                 }
             }
             return List.copyOf(found);
@@ -490,6 +530,13 @@ final class Planner {
         GeneratorTerrain terrain = new GeneratorTerrain(sources, this.terrain, id);
         Search found = search(terrain, kind, Router.Options.DEFAULT, starts, goals, obstacles, waypoints);
         int expanded = found.expanded();
+        Search dry = found;
+        // 只因为水太宽走不通的，放宽到摆渡的宽度再找一次；原来走得通的路不受影响。
+        boolean ferrying = found.path() == null && found.wide();
+        if (ferrying) {
+            found = search(terrain, kind, Router.Options.DEFAULT.withSpan(BridgeStyle.FERRY_WIDEST), starts, goals, obstacles, waypoints);
+            expanded += found.expanded();
+        }
         List<int[]> smooth = null;
         if (found.path() != null) {
             // 平滑（去折点、切角）会把线往房子那边挪一两格：平滑后再按路面格子查一遍，压房子就退回格点折线，
@@ -505,7 +552,8 @@ final class Planner {
                     smooth = null;
                     for (Router.Options stricter : STRICTER) {
                         Roads.LOGGER.info("铺路规划：{} 格点折线也压房子（{}），逐格查、离房子再隔 {} 格重找", id, clipped, stricter.margin());
-                        found = search(terrain, kind, stricter, starts, goals, obstacles, waypoints);
+                        found = search(terrain, kind, ferrying ? stricter.withSpan(BridgeStyle.FERRY_WIDEST) : stricter, starts, goals,
+                                obstacles, waypoints);
                         expanded += found.expanded();
                         if (found.path() == null) {
                             break;
@@ -516,7 +564,7 @@ final class Planner {
                             smooth = plain;
                             break;
                         }
-                        found = new Search(null, "绕不开房子", 0);
+                        found = new Search(null, "绕不开房子", 0, false);
                     }
                 }
             }
@@ -530,6 +578,13 @@ final class Planner {
         smooth = leadIn(smooth, a, b);
         int[] crossings = crossings(terrain, smooth);
         Optional<Route.Pavilion> pavilion = waypoints.isEmpty() ? pavilion(terrain, kind, smooth, obstacles, a, b) : Optional.empty();
+        BridgePlanner.Plan spans = bridges(terrain, id, kind, smooth, obstacles, pavilion, false);
+        if (ferrying && spans.gaps() > 0) {
+            // 摆渡也过不去：和从前一样算修不成。
+            record(terrain);
+            logRoute(id, started, expanded, terrain, dry.reason());
+            return Route.failed(id, kind, from, to, a != null ? a.center() : smooth.getFirst(), dry.reason());
+        }
         record(terrain);
         logRoute(id, started, expanded, terrain, Math.round(Smoother.length(smooth)) + " 格");
         stats.routesPlanned.incrementAndGet();
@@ -541,10 +596,50 @@ final class Planner {
             }
         }
         Route planned = Route.planned(id, kind, from, to, smooth, pavilion, crossings, villages);
+        planned.bridge(spans.bridges(), false);
         // 路面格子和路牌的字在这里（规划线程）先算好，铺的时候不在主线程算。
         planned.cells();
         planned.signs();
         return planned;
+    }
+
+    /** 给一条定下的路配桥。onlyGaps 见 {@link BridgePlanner#plan}。 */
+    private BridgePlanner.Plan bridges(GeneratorTerrain terrain, String id, RoadKind kind, List<int[]> points, List<Rect> obstacles,
+                                       Optional<Route.Pavilion> pavilion, boolean onlyGaps) {
+        long started = System.nanoTime();
+        int before = terrain.samples();
+        Rect kiosk = pavilion.map(found -> Forecast.rect(Waysides.pavilionBox(found)).inflate(2)).orElse(null);
+        BridgePlanner planner = new BridgePlanner(terrain, kind, points,
+                box -> kiosk != null && kiosk.intersects(box) || obstacles.stream().anyMatch(box::intersects) || built(box),
+                this::built, id.hashCode());
+        BridgePlanner.Plan plan = planner.plan(onlyGaps);
+        long nanos = System.nanoTime() - started;
+        stats.bridgeNanos.addAndGet(nanos);
+        if (!plan.bridges().isEmpty() || plan.gaps() > 0) {
+            Roads.LOGGER.info("铺路配桥：{} {} ms，新问地形 {} 列，还断 {} 处，{}", id, nanos / 1_000_000, terrain.samples() - before, plan.gaps(),
+                    plan.bridges().stream().map(bridge -> bridge.style() + "@" + bridge.line().getFirst()[0] + "," + bridge.line().getFirst()[1]
+                            + "+" + (bridge.to() - bridge.from())).toList());
+        }
+        return plan;
+    }
+
+    /** 老存档的路补配桥：只管 5 格以上的断口。 */
+    List<Bridge> bridges(Route route) {
+        GeneratorTerrain terrain = new GeneratorTerrain(sources, this.terrain, route.id);
+        List<Bridge> found = bridges(terrain, route.id, route.kind, route.points(), List.of(), route.pavilion, true).bridges();
+        record(terrain);
+        return found;
+    }
+
+    private boolean built(Rect box) {
+        for (int x : new int[] {box.minX(), box.centerX(), box.maxX()}) {
+            for (int z : new int[] {box.minZ(), box.centerZ(), box.maxZ()}) {
+                if (buildingsNear(x, z).stream().anyMatch(box::intersects)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -585,8 +680,8 @@ final class Planner {
         }
     }
 
-    /** 一次寻路（分几段过路亭）：折线，或失败原因；expanded 是几段合计展开的状态数。 */
-    private record Search(List<int[]> path, String reason, int expanded) { }
+    /** 一次寻路（分几段过路亭）：折线，或失败原因；expanded 是几段合计展开的状态数，wide 是走不通而且有水太宽拦着。 */
+    private record Search(List<int[]> path, String reason, int expanded, boolean wide) { }
 
     private Search search(GeneratorTerrain terrain, RoadKind kind, Router.Options options, List<Rect> starts, List<Rect> goals,
                           List<Rect> obstacles, List<Rect> waypoints) {
@@ -609,11 +704,11 @@ final class Planner {
                 stats.routesRetried.incrementAndGet();
             }
             if (!result.ok()) {
-                return new Search(null, result.reason(), expanded);
+                return new Search(null, result.reason(), expanded, result.wide() > 0);
             }
             path.addAll(leg == 0 ? result.path() : result.path().subList(1, result.path().size()));
         }
-        return new Search(path, "ok", expanded);
+        return new Search(path, "ok", expanded, false);
     }
 
     /** 路面第一处落进聚落建筑的格子和那座建筑，没有就是 null（固定的几处是让路的范围，两头的口子在里面，不拿来查）。 */

@@ -38,8 +38,9 @@ public final class RoadLinesReader {
         int at = -1;
         double distance = radius;
         for (Route route : around(roads.get().index, pos, radius)) {
-            List<int[]> points = route.points();
-            IntPredicate usable = usable(route, points);
+            Route.Walk walk = route.walk();
+            List<int[]> points = walk.points();
+            IntPredicate usable = i -> walk.open()[i];
             int found = Stretches.closest(points, x, z, distance, usable);
             if (found < 0) {
                 continue;
@@ -75,25 +76,23 @@ public final class RoadLinesReader {
         return found;
     }
 
-    private static IntPredicate usable(Route route, List<int[]> points) {
-        double[] along = Stretches.along(points);
-        return i -> route.paved.contains(Raster.chunk(points.get(i)[0] >> 4, points.get(i)[1] >> 4))
-                && route.crossingWidth((float) along[i]) == 0;
-    }
-
     public static boolean onRoad(ServerLevel level, BlockPos pos) {
         Optional<Roads> roads = roads(level);
         if (roads.isEmpty() || !level.isLoaded(pos)) {
             return false;
         }
+        long chunk = Raster.chunk(pos.getX() >> 4, pos.getZ() >> 4);
+        // 桥上有廊顶、亭子的，地表是顶不是桥面，先单独看。
+        if (roads.get().index.at(chunk).stream().anyMatch(entry -> entry.route().onBridge(pos.getX(), pos.getY(), pos.getZ()))) {
+            return true;
+        }
         int surface = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, pos.getX(), pos.getZ());
         if (Math.abs(surface - pos.getY()) > SURFACE_REACH) {
             return false;
         }
-        long chunk = Raster.chunk(pos.getX() >> 4, pos.getZ() >> 4);
         for (RoadIndex.Entry entry : roads.get().index.at(chunk)) {
             if (entry.route().paved.contains(chunk) && entry.route().cells().getOrDefault(chunk, List.of()).stream()
-                    .anyMatch(cell -> cell.x() == pos.getX() && cell.z() == pos.getZ())) {
+                    .anyMatch(cell -> cell.x() == pos.getX() && cell.z() == pos.getZ() && !entry.route().yielded(cell.along()))) {
                 return true;
             }
         }

@@ -34,7 +34,7 @@ import net.minecraft.world.level.storage.TagValueOutput;
  *
  * <p>顺地形：路面就是原地面那一层，换成路的材料；只把夹在两边路面之间、低一两格的小坑垫平（不填谷）。
  * 坡上相邻两格差一格时，低的那格上面补一块半砖。路面上的草花、树干树叶清掉。原地面不是天然方块（房子、村里的街）的格子不铺。
- * 过窄水（水面不超过 {@link #STEPPING} 格）在中心线放踏石；更宽的水等桥。
+ * 过窄水（水面不超过 {@link #STEPPING} 格）在中心线放踏石；更宽的水等桥；规划时没料到的水面整幅架石板，路不断。
  */
 public final class Paver {
     /** 水面不超过这么宽，放踏石。 */
@@ -51,7 +51,7 @@ public final class Paver {
     static final int SLICE = 1;
     /** 补铺时路亭一份落几层。 */
     private static final int LAYERS = 1;
-    private static final int[][] SIDES = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    static final int[][] SIDES = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
 
     private Paver() { }
 
@@ -64,12 +64,12 @@ public final class Paver {
     }
 
     /** 一条路在一块区块里的活，可以分几份做。 */
-    static final class Job {
+    static final class Job implements Backfill.Work {
         /** 量地面、铺路面、立牌、落路亭四段。 */
         static final int STAGES = 4;
         final Route route;
         final long chunk;
-        private final List<Raster.Cell> cells;
+        private List<Raster.Cell> cells;
         private Map<Long, Integer> ground;
         private final Map<Long, Integer> measured = new HashMap<>();
         private List<Waysides.Sign> signs;
@@ -82,7 +82,6 @@ public final class Paver {
         Job(Route route, long chunk) {
             this.route = route;
             this.chunk = chunk;
-            this.cells = route.cells().getOrDefault(chunk, List.of());
         }
 
         /** 做至多 budget 格（量地面、铺路面），或立一块牌，或落一份路亭；做完返回 true。 */
@@ -90,6 +89,11 @@ public final class Paver {
             // 剧情占地和起点村钟旁：每份取最新的快照（补铺排队时还没登记的，开铺时登记了也要让开）。
             Roads roads = Roads.current();
             Keepout.Snapshot keep = roads == null ? Keepout.Snapshot.EMPTY : roads.keepout();
+            if (cells == null) {
+                // 让给桥的那几段不铺，等桥来接。开铺时才看：排着队的时候桥可能已经定了不放。
+                cells = route.cells().getOrDefault(chunk, List.of()).stream()
+                        .filter(cell -> !route.yielded(cell.along())).toList();
+            }
             switch (stage) {
                 case 0 -> {
                     // 先量这块里各格的原地面（分份量），量完再算垫坑。
@@ -103,7 +107,7 @@ public final class Paver {
                     }
                     next = end;
                     if (next >= cells.size()) {
-                        ground = filled(cells, measured);
+                        ground = decked(level, route, cells, filled(cells, measured), measured, false);
                         next = 0;
                         stage = 1;
                     }
@@ -111,7 +115,7 @@ public final class Paver {
                 case 1 -> {
                     int end = Math.min(cells.size(), next + budget);
                     for (int i = next; i < end; i++) {
-                        cell(level, route, cells.get(i), ground, flags, keep, structures);
+                        cell(level, route, cells.get(i), ground, flags, keep, structures, false);
                     }
                     next = end;
                     if (next >= cells.size()) {
@@ -125,7 +129,9 @@ public final class Paver {
                     // 一份立一块牌。
                     if (next < signs.size()) {
                         Waysides.Sign sign = signs.get(next++);
-                        if (!kept(route, keep, sign.x(), sign.z()) && !kept(route, keep, sign.postX(), sign.postZ())) {
+                        if (!kept(route, keep, sign.x(), sign.z()) && !kept(route, keep, sign.postX(), sign.postZ())
+                                && (roads == null || roads.index.at(chunk).stream().noneMatch(entry ->
+                                entry.route().bridging(sign.x(), sign.z()) || entry.route().bridging(sign.postX(), sign.postZ())))) {
                             post(level, sign, flags);
                         }
                     }
@@ -146,8 +152,38 @@ public final class Paver {
             return stage == 4;
         }
 
+        @Override
+        public String name() {
+            return route.id + "@" + chunk;
+        }
+
+        @Override
+        public Route route() {
+            return route;
+        }
+
+        @Override
+        public boolean loaded(ServerLevel level) {
+            return level.getChunkSource().getChunkNow(Raster.chunkX(chunk), Raster.chunkZ(chunk)) != null;
+        }
+
+        @Override
+        public boolean step(ServerLevel level) {
+            return step(level, Backfill.FLAGS, SLICE);
+        }
+
+        @Override
+        public boolean finished(RoadStats stats) {
+            if (!route.paved.add(chunk)) {
+                return false;
+            }
+            stats.backfilledChunks.incrementAndGet();
+            return true;
+        }
+
         /** 下一份做哪一段，0 到 {@link #STAGES} - 1（补铺按段估耗时）。 */
-        int stage() {
+        @Override
+        public int stage() {
             return Math.min(stage, STAGES - 1);
         }
 
@@ -156,13 +192,14 @@ public final class Paver {
                 case 0 -> "量地面";
                 case 1 -> "铺路面";
                 case 2 -> "立牌";
-                default -> "路亭";
+                case 3 -> "路亭";
+                default -> BridgeJob.stageName(stage - STAGES);
             };
         }
     }
 
     /** 量好的各格原地面，垫平小坑以后的高度（铺之前量一遍，小坑和半砖都按它判）。 */
-    private static Map<Long, Integer> filled(List<Raster.Cell> cells, Map<Long, Integer> found) {
+    static Map<Long, Integer> filled(List<Raster.Cell> cells, Map<Long, Integer> found) {
         // 垫小坑：比四邻里的路面都低、低得不多，垫到四邻里最低的那格。
         Map<Long, Integer> filled = new HashMap<>(found);
         for (Raster.Cell cell : cells) {
@@ -183,6 +220,57 @@ public final class Paver {
         return filled;
     }
 
+    /**
+     * 规划时没料到的水（真地形和规划的差一两格，岸边整段都可能是水）整幅铺过去，在 heights 里记下铺在哪一层：
+     * 一格深、挨着一样高的路面的垫实在水面那一层，别的架石板，高水面一格，底下的水不动。
+     * @param scarce 规划里说有水的格子也这样铺（桥位上水太少、桥不放时）
+     */
+    static Map<Long, Integer> decked(WorldGenLevel level, Route route, List<Raster.Cell> cells, Map<Long, Integer> heights,
+                                     Map<Long, Integer> measured, boolean scarce) {
+        Map<Long, Integer> made = new HashMap<>(heights);
+        Map<Long, Boolean> wet = new HashMap<>();
+        boolean decked = false;
+        for (Raster.Cell cell : cells) {
+            wet.put(key(cell.x(), cell.z()), wet(level.getBlockState(new BlockPos(cell.x(), measured.get(key(cell.x(), cell.z())), cell.z()))));
+        }
+        for (Raster.Cell cell : cells) {
+            long key = key(cell.x(), cell.z());
+            if (!wet.get(key) || !unforeseen(route, cell, scarce)) {
+                continue;
+            }
+            int surface = measured.get(key);
+            boolean beside = false;
+            for (int[] side : SIDES) {
+                long other = key(cell.x() + side[0], cell.z() + side[1]);
+                beside |= Boolean.FALSE.equals(wet.get(other)) && measured.get(other) <= surface;
+            }
+            made.put(key, beside && shallow(level, cell.x(), surface, cell.z()) ? surface : surface + 1);
+            decked = true;
+        }
+        // 架高以后，夹在石板中间的矮格成了小坑，再垫一遍；没架过的不动。
+        return decked ? filled(cells, made) : made;
+    }
+
+    /** 这一格的水要不要整幅铺过去；软地带里照旧只放踏石。 */
+    private static boolean unforeseen(Route route, Raster.Cell cell, boolean scarce) {
+        return (scarce || route.crossingWidth(cell.along()) == 0) && !route.soft(cell.x(), cell.z());
+    }
+
+    private static boolean wet(BlockState state) {
+        return !state.getFluidState().isEmpty() || state.is(BlockTags.ICE);
+    }
+
+    private static boolean shallow(WorldGenLevel level, int x, int surface, int z) {
+        return level.getBlockState(new BlockPos(x, surface - 1, z)).getFluidState().isEmpty();
+    }
+
+    /** 架在水面上的石板：平石、安山岩、苔石混着来，按坐标定；上半砖，板面和满格一样高。 */
+    static BlockState plank(int x, int z) {
+        int roll = hash(x, z) % 10;
+        Block block = roll < 5 ? Blocks.STONE_SLAB : roll < 8 ? Blocks.ANDESITE_SLAB : Blocks.MOSSY_COBBLESTONE_SLAB;
+        return block.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP);
+    }
+
     /** 牌立不立：剧情占地、起点村钟旁、软地带里都不立。 */
     private static boolean kept(Route route, Keepout.Snapshot keep, int x, int z) {
         return keep.blocks(x, z) || route.soft(x, z);
@@ -195,8 +283,8 @@ public final class Paver {
         return keep.blocks(area) || route.soft(area);
     }
 
-    private static void cell(WorldGenLevel level, Route route, Raster.Cell cell, Map<Long, Integer> grounds, int flags,
-                             Keepout.Snapshot keep, List<BoundingBox> structures) {
+    static void cell(WorldGenLevel level, Route route, Raster.Cell cell, Map<Long, Integer> grounds, int flags,
+                             Keepout.Snapshot keep, List<BoundingBox> structures, boolean scarce) {
         int x = cell.x();
         int z = cell.z();
         if (keep.blocks(x, z)) {
@@ -209,12 +297,18 @@ public final class Paver {
         boolean soft = route.soft(x, z);
         int y = grounds.get(key(x, z));
         BlockState state = level.getBlockState(new BlockPos(x, original, z));
-        if (!state.getFluidState().isEmpty() || state.is(BlockTags.ICE)) {
+        if (wet(state) && unforeseen(route, cell, scarce)) {
+            BlockPos at = new BlockPos(x, y, z);
+            level.setBlock(at, y > original ? plank(x, z) : stone(x, z), flags);
+            clearAbove(level, at, flags);
+            step(level, route, x, y, z, grounds, flags);
+            return;
+        }
+        if (wet(state)) {
             // 过水：窄水在中心线放踏石，宽水留给桥。
-            // 规划时没见到的水（湖、水坑）不知道多宽，只在一格深时当窄水。
+            // 软地带里规划时没见到的水（湖、水坑）不知道多宽，只在一格深时当窄水。
             int width = route.crossingWidth(cell.along());
-            boolean shallow = level.getBlockState(new BlockPos(x, original - 1, z)).getFluidState().isEmpty();
-            boolean narrow = width == 0 ? shallow : width <= STEPPING;
+            boolean narrow = width == 0 ? shallow(level, x, original, z) : width <= STEPPING;
             if (narrow && cell.center()) {
                 level.setBlock(new BlockPos(x, original, z), soft ? Blocks.MOSSY_COBBLESTONE.defaultBlockState() : stone(x, z), flags);
             }
@@ -229,10 +323,14 @@ public final class Paver {
         BlockPos at = new BlockPos(x, y, z);
         level.setBlock(at, surface(level, route.kind, at, soft), flags);
         clearAbove(level, at, flags);
-        if (soft) {
-            return;
+        if (!soft) {
+            step(level, route, x, y, z, grounds, flags);
         }
-        // 半砖：四邻里有路面高出一格的，这格上面补半砖。
+    }
+
+    /** 半砖：四邻里有路面高出一格的，这格上面补半砖。 */
+    private static void step(WorldGenLevel level, Route route, int x, int y, int z, Map<Long, Integer> grounds, int flags) {
+        BlockPos at = new BlockPos(x, y, z);
         for (int[] side : SIDES) {
             Integer other = grounds.get(key(x + side[0], z + side[1]));
             if (other == null) {
@@ -251,14 +349,19 @@ public final class Paver {
      */
     private static Integer beyond(WorldGenLevel level, Route route, int x, int z, int nx, int nz) {
         long chunk = Raster.chunk(nx >> 4, nz >> 4);
-        if (chunk == Raster.chunk(x >> 4, z >> 4) || !level.hasChunk(nx >> 4, nz >> 4)
+        if (chunk == Raster.chunk(x >> 4, z >> 4) || !present(level, nx >> 4, nz >> 4)
                 || route.cells().getOrDefault(chunk, List.of()).stream().noneMatch(cell -> cell.x() == nx && cell.z() == nz)) {
             return null;
         }
         return ground(level, nx, nz);
     }
 
-    /** 原地面：从地表往下，穿过空气、草花、树叶树干和路上的半砖，第一格别的方块。 */
+    /** 区块真的在内存里了。补铺时不能问 hasChunk：区块刚排上队、还没载完它就答在，接着去量高会当场把它载进来。 */
+    private static boolean present(WorldGenLevel level, int x, int z) {
+        return level instanceof ServerLevel server ? server.getChunkSource().getChunkNow(x, z) != null : level.hasChunk(x, z);
+    }
+
+    /** 原地面：从地表往下，穿过空气、草花、树叶树干和路上的半砖，第一格别的方块；有水的地方是水面那一格。 */
     static int ground(WorldGenLevel level, int x, int z) {
         int top = level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1;
         BlockPos.MutableBlockPos at = new BlockPos.MutableBlockPos(x, top, z);
@@ -272,8 +375,14 @@ public final class Paver {
         return at.getY();
     }
 
-    /** 草花、雪层、树苗、树叶、树干：路面上方清掉的东西，找地面时穿过去。 */
+    /**
+     * 草花、雪层、树苗、树叶、树干：路面上方清掉的东西，找地面时穿过去。
+     * 水和水草不算：原版的「可替换」里有水，算进来路就会铺到河底，还把上面的水清掉（0.1.1 就是这样）。
+     */
     static boolean vegetation(BlockState state) {
+        if (!state.getFluidState().isEmpty() && !state.is(BlockTags.LEAVES)) {
+            return false;
+        }
         return state.is(BlockTags.REPLACEABLE) || state.is(BlockTags.REPLACEABLE_BY_TREES) || state.is(BlockTags.FLOWERS)
                 || state.getBlock() instanceof net.minecraft.world.level.block.SaplingBlock || state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS)
                 || state.is(Blocks.SWEET_BERRY_BUSH) || state.is(Blocks.BROWN_MUSHROOM) || state.is(Blocks.RED_MUSHROOM)
@@ -289,7 +398,7 @@ public final class Paver {
                 || state.is(Blocks.MYCELIUM) || state.is(Blocks.MUD) || state.is(Blocks.MOSS_BLOCK);
     }
 
-    private static boolean ownSlab(BlockState state) {
+    static boolean ownSlab(BlockState state) {
         return (state.is(Blocks.COBBLESTONE_SLAB) || state.is(Blocks.MOSSY_COBBLESTONE_SLAB))
                 && state.getValue(SlabBlock.TYPE) == SlabType.BOTTOM;
     }
@@ -303,7 +412,7 @@ public final class Paver {
      * 路面材料：官道碎石掺砂土、少量圆石；小路是土径掺砂土。按坐标定，重铺不变。
      * 软地带里不用圆石和土径（剧情论剑观武台定址时把它们当成「有人盖过」）：官道换成苔石，小路换成砂土掺缠根泥土。
      */
-    private static BlockState surface(WorldGenLevel level, RoadKind kind, BlockPos at, boolean soft) {
+    static BlockState surface(WorldGenLevel level, RoadKind kind, BlockPos at, boolean soft) {
         int roll = hash(at.getX(), at.getZ()) % 100;
         if (soft) {
             if (kind == RoadKind.TRUNK) {
@@ -328,7 +437,7 @@ public final class Paver {
         return roll < 75 ? Blocks.DIRT_PATH.defaultBlockState() : Blocks.COARSE_DIRT.defaultBlockState();
     }
 
-    private static BlockState slab(int x, int z) {
+    static BlockState slab(int x, int z) {
         Block block = hash(x, z) % 10 < 7 ? Blocks.COBBLESTONE_SLAB : Blocks.MOSSY_COBBLESTONE_SLAB;
         return block.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM);
     }
@@ -338,10 +447,22 @@ public final class Paver {
     }
 
     /** 路面上方：头顶几格里的草花树木清掉；碰上树干就顺着往上把整棵树干和贴着它的树叶清掉。 */
-    private static void clearAbove(WorldGenLevel level, BlockPos at, int flags) {
+    static void clearAbove(WorldGenLevel level, BlockPos at, int flags) {
+        clearAbove(level, at, flags, 1, TRUNK);
+    }
+
+    /**
+     * 同上，分几回清：从上方第 from 格起，清掉 most 格就停。返回下回从第几格接着清，清完了是 0。
+     * 过了 {@link #HEADROOM} 还要接着清的必定是树，所以只在那以上停，不用另记清没清到树干。
+     */
+    static int clearAbove(WorldGenLevel level, BlockPos at, int flags, int from, int most) {
         BlockPos.MutableBlockPos above = at.mutable();
-        boolean trunk = false;
-        for (int i = 1; i <= TRUNK; i++) {
+        boolean trunk = from > HEADROOM;
+        int cleared = 0;
+        for (int i = from; i <= TRUNK; i++) {
+            if (i > HEADROOM && cleared >= most) {
+                return trunk ? i : 0;
+            }
             above.setY(at.getY() + i);
             BlockState state = level.getBlockState(above);
             boolean clear;
@@ -354,11 +475,13 @@ public final class Paver {
                 clear = trunk && (state.is(BlockTags.LOGS) || state.is(BlockTags.LEAVES));
             }
             if (!clear) {
-                return;
+                return 0;
             }
             trunk |= state.is(BlockTags.LOGS);
             level.setBlock(above, Blocks.AIR.defaultBlockState(), flags);
+            cleared++;
         }
+        return 0;
     }
 
     /** 立路标：指路牌是地上一块云杉立牌，里程牌是一根两格高的剥皮橡木桩、桩上朝路钉一块橡木挂牌。 */
@@ -468,13 +591,17 @@ public final class Paver {
         if (fromLayer == 0) {
             for (int x = minX; x <= maxX; x++) {
                 for (int z = minZ; z <= maxZ; z++) {
-                    for (int y = ground(level, x, z) + 1; y < floor; y++) {
+                    int bed = ground(level, x, z);
+                    while (bed > level.getMinY() && !level.getFluidState(new BlockPos(x, bed, z)).isEmpty()) {
+                        bed--;
+                    }
+                    for (int y = bed + 1; y < floor; y++) {
                         level.setBlock(new BlockPos(x, y, z), Blocks.DIRT.defaultBlockState(), flags);
                     }
                     for (int y = floor; y <= box.maxY(); y++) {
                         BlockPos at = new BlockPos(x, y, z);
                         BlockState state = level.getBlockState(at);
-                        if (!state.isAir() && (vegetation(state) || natural(state))) {
+                        if (!state.isAir() && (vegetation(state) || natural(state) || !state.getFluidState().isEmpty())) {
                             level.setBlock(at, Blocks.AIR.defaultBlockState(), flags);
                         }
                     }
@@ -496,11 +623,11 @@ public final class Paver {
         return true;
     }
 
-    private static long key(int x, int z) {
+    static long key(int x, int z) {
         return ((long) x << 32) ^ (z & 0xffffffffL);
     }
 
-    private static int hash(int x, int z) {
+    static int hash(int x, int z) {
         int h = x * 0x45d9f3b ^ z * 0x119de1f3;
         h ^= h >>> 16;
         h *= 0x7feb352d;

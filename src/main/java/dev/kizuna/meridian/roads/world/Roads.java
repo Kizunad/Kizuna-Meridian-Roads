@@ -1,5 +1,6 @@
 package dev.kizuna.meridian.roads.world;
 
+import dev.kizuna.meridian.roads.plan.Bridge;
 import dev.kizuna.meridian.roads.plan.Raster;
 import dev.kizuna.meridian.roads.plan.Rect;
 import dev.kizuna.meridian.story.api.JianghuSites;
@@ -32,8 +33,16 @@ public final class Roads {
     private static final int SCHEDULE_EVERY = 20;
     /** 隔几刻重抄一次剧情占地（剧情先定址、过好些刻才动土，这点延迟碰不上）。 */
     private static final int KEEPOUT_EVERY = 10;
+    private static final int BRIDGE_EVERY = 10;
     /** 一块区域规划出错后，隔这么多刻再试。 */
     private static final int RETRY = 6000;
+    /** 玩家离老路多近才给它补配桥。 */
+    private static final double BRIDGE_REACH = 1024;
+    /** 离得远的老路，算玩家每刻最多走近这么多格，据此定下回什么时候再看；最久隔 {@link #FAR_LONGEST} 刻（会传送）。 */
+    private static final double FAR_SPEED = 2;
+    private static final int FAR_LONGEST = 600;
+    /** 桥和引道四周这么近有人就先不放，免得把人埋进去。 */
+    private static final int BRIDGE_CLEAR = 4;
     private static volatile Roads current;
 
     public final RoadIndex index = new RoadIndex();
@@ -56,6 +65,15 @@ public final class Roads {
     /** 测试用：这些区域不真算，交给给定的替身（还是在规划线程上跑）。 */
     final Map<Long, java.util.function.Supplier<Planner.Result>> testRegions = new java.util.concurrent.ConcurrentHashMap<>();
     private int ticks;
+    /** 桥的模板，规划线程上读好才有。 */
+    private volatile BridgeTemplates templates;
+    /** 等着放的桥，只在主线程动。 */
+    private final java.util.Set<Waiting> waitingBridges = new java.util.LinkedHashSet<>();
+    private CompletableFuture<Void> bridging;
+    /** 还没配桥、离玩家又远的老路，到这一刻再看。 */
+    private final Map<String, Integer> lookAgain = new HashMap<>();
+
+    private record Waiting(RoadIndex.Entry entry, Route.Span span) { }
     /** 铺路不碰的剧情占地和起点村钟旁，主线程每刻抄一份，世界生成线程只读。 */
     private volatile Keepout.Snapshot keepout = Keepout.Snapshot.EMPTY;
 
@@ -74,6 +92,7 @@ public final class Roads {
         pool.execute(Signage::get);
         // 路亭模板同理：第一次取要读文件、解析，规划线程上先取一遍，之后主线程取的是缓存。
         pool.execute(this::preloadKiosks);
+        pool.execute(() -> templates = BridgeTemplates.load(level));
         // 登记过的镇：推算出落在哪，报给剧情（榜文上听说得到）。没有镇登记时是空操作。
         Forecast.Sources sources = Forecast.Sources.of(level);
         pool.execute(() -> {
@@ -83,6 +102,114 @@ public final class Roads {
                 LOGGER.error("铺路：推算镇址出错", error);
             }
         });
+    }
+
+    /** 老存档的路补配桥：离谁最近的先配，一次一条。 */
+    private void bridgeOld() {
+        if (bridging != null) {
+            if (!bridging.isDone()) {
+                return;
+            }
+            bridging = null;
+        }
+        List<int[]> viewers = viewers();
+        if (viewers.isEmpty()) {
+            return;
+        }
+        RoadIndex.Entry nearest = null;
+        double best = BRIDGE_REACH;
+        for (RoadIndex.Entry entry : index.all()) {
+            if (!entry.route().bridgeless() || entry.route().failed()
+                    || lookAgain.getOrDefault(entry.route().id, 0) > ticks) {
+                continue;
+            }
+            double closest = Double.MAX_VALUE;
+            List<int[]> points = entry.route().points();
+            for (int i = 0; i < points.size(); i += 16) {
+                for (int[] viewer : viewers) {
+                    closest = Math.min(closest, Math.hypot(points.get(i)[0] - viewer[0], points.get(i)[1] - viewer[1]));
+                }
+            }
+            if (closest >= BRIDGE_REACH) {
+                lookAgain.put(entry.route().id, ticks + (int) Math.clamp((closest - BRIDGE_REACH) / FAR_SPEED, SCHEDULE_EVERY, FAR_LONGEST));
+            } else if (closest < best) {
+                best = closest;
+                nearest = entry;
+            }
+        }
+        if (nearest == null) {
+            return;
+        }
+        RoadIndex.Entry entry = nearest;
+        bridging = CompletableFuture.supplyAsync(() -> planner.bridges(entry.route()), pool).handleAsync((bridges, error) -> {
+            if (error != null) {
+                // 配不出来就当没有桥，别每秒重试。
+                LOGGER.error("铺路：给老路 {} 配桥出错", entry.route().id, error);
+            }
+            bridgeLate(entry, error != null ? List.of() : bridges);
+            return null;
+        }, level.getServer());
+    }
+
+    /** 给一条老路配上算好的桥，已经载入的地方排着放。 */
+    void bridgeLate(RoadIndex.Entry entry, List<Bridge> bridges) {
+        entry.route().bridge(bridges, true);
+        lookAgain.remove(entry.route().id);
+        entry.owner().setDirty();
+        index.extend(entry);
+        offerLoaded(entry);
+    }
+
+    private List<int[]> viewers() {
+        List<int[]> found = new ArrayList<>(testViewers);
+        level.players().forEach(player -> found.add(new int[] {player.getBlockX(), player.getBlockZ()}));
+        return found;
+    }
+
+    /** 等着放的桥：桥位上的区块全载入、没有人站在上面，才排进补铺；一块都不在了就不等，下回载入再说。 */
+    private void raiseBridges() {
+        waitingBridges.removeIf(waiting -> {
+            Route route = waiting.entry().route();
+            Route.Span span = waiting.span();
+            if (span.state == Route.Span.BUILT || span.state == Route.Span.REFUSED) {
+                return true;
+            }
+            java.util.Set<Long> chunks = BridgeJob.chunks(route, span);
+            if (chunks.stream().noneMatch(chunk -> level.getChunkSource().getChunkNow(Raster.chunkX(chunk), Raster.chunkZ(chunk)) != null)) {
+                return true;
+            }
+            Optional<List<BridgeTemplates.Cell>> blocks = templates == null ? Optional.empty() : templates.of(span.bridge.style());
+            if (span.state == Route.Span.WAITING && twinUnderway(span)) {
+                return false;
+            }
+            if (blocks.isPresent() && !occupied(span.bridge) && BridgeJob.ready(level, chunks)) {
+                backfill.offer(route.id + "#" + span.bridge.first(), () -> new BridgeJob(this, route, span, blocks.get()));
+            }
+            return false;
+        });
+    }
+
+    /** 别的路的同一座桥排着队或正在放：等它放完再来，不然会撞上放了一半的桥，当成别人盖的。 */
+    private boolean twinUnderway(Route.Span span) {
+        for (RoadIndex.Entry entry : index.all()) {
+            for (Route.Span other : entry.route().spans()) {
+                if (other != span && other.bridge.samePlace(span.bridge)
+                        && (other.state == Route.Span.BUILDING || backfill.queued(entry.route().id + "#" + other.bridge.first()))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean occupied(Bridge bridge) {
+        List<Rect> areas = new ArrayList<>();
+        if (bridge.templated()) {
+            areas.add(bridge.box().inflate(BRIDGE_CLEAR));
+        }
+        bridge.line().forEach(point -> areas.add(Rect.around(point[0], point[1], BRIDGE_CLEAR)));
+        return level.players().stream().anyMatch(player -> !player.isSpectator()
+                && areas.stream().anyMatch(area -> area.contains(player.getBlockX(), player.getBlockZ())));
     }
 
     private void preloadKiosks() {
@@ -134,6 +261,9 @@ public final class Roads {
         }
         collect();
         if (paving) {
+            if (ticks % BRIDGE_EVERY == 0) {
+                raiseBridges();
+            }
             backfill.tick(level, index);
         }
         if (planning && ticks % SCHEDULE_EVERY == 0) {
@@ -149,6 +279,7 @@ public final class Roads {
         long key = chunk.getPos().pack();
         for (RoadIndex.Entry entry : index.at(key)) {
             backfill.offer(entry, key);
+            awaitBridges(entry);
         }
     }
 
@@ -162,6 +293,14 @@ public final class Roads {
         }
     }
 
+    private void awaitBridges(RoadIndex.Entry entry) {
+        for (Route.Span span : entry.route().spans()) {
+            if (span.state != Route.Span.BUILT && span.state != Route.Span.REFUSED) {
+                waitingBridges.add(new Waiting(entry, span));
+            }
+        }
+    }
+
     public int pendingBackfill() {
         return backfill.pending();
     }
@@ -170,6 +309,7 @@ public final class Roads {
     public int runningJobs() {
         boolean jianghuDue = jianghuJob == null && !RoadData.jianghu(level).planned() && JianghuSites.of(level).isPresent();
         return (int) regionJobs.values().stream().filter(job -> !job.isDone()).count() + (jianghuJob != null && !jianghuJob.isDone() ? 1 : 0)
+                + (bridging != null && !bridging.isDone() ? 1 : 0)
                 + (planning ? waiting + (jianghuDue ? 1 : 0) : 0);
     }
 
@@ -195,6 +335,7 @@ public final class Roads {
         for (int[] viewer : testViewers) {
             players.add(new int[] {Forecast.regionOf(viewer[0]), Forecast.regionOf(viewer[1])});
         }
+        bridgeOld();
         PlanOrder order = PlanOrder.of(players, PLAN_REACH, this::wants);
         waiting = order.regions().size();
         boolean busy = regionJobs.values().stream().anyMatch(job -> !job.isDone()) || jianghuJob != null && !jianghuJob.isDone();
@@ -324,6 +465,7 @@ public final class Roads {
         if (entry == null || entry.route().failed()) {
             return;
         }
+        awaitBridges(entry);
         for (long chunk : entry.route().chunks()) {
             if (!entry.route().paved.contains(chunk)
                     && level.getChunkSource().getChunkNow(Raster.chunkX(chunk), Raster.chunkZ(chunk)) != null) {
