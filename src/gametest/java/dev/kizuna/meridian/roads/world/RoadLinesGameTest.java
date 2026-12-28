@@ -12,6 +12,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
 
 /** 给别的仓查路的只读门面：只答铺好的、连着的、不过水的一段，不为查询载入区块。 */
 public final class RoadLinesGameTest {
@@ -75,5 +76,26 @@ public final class RoadLinesGameTest {
             test.assertFalse(RoadLines.onRoad(level, new BlockPos(REMOTE + 100, feet.getY(), z)), "没铺的那块不算");
             level.setChunkForced(REMOTE >> 4, z >> 4, false);
         });
+    }
+
+    /** 定下的路不管铺没铺都答碰得到；外圈以外、换个种子都答没有。 */
+    @GameTest
+    public void plannedAnswersForUnpavedStretch(GameTestHelper test) {
+        int z = REMOTE + 1032;
+        long seed = test.getLevel().getSeed();
+        Roads.current().adoptForTest(route("test:planned", z), Forecast.regionOf(REMOTE), Forecast.regionOf(z));
+        test.assertTrue(RoadLines.planned(seed, box(REMOTE + 20, z, 4)), "铺好的那段该碰得到");
+        test.assertTrue(RoadLines.planned(seed, box(REMOTE + 140, z, 4)), "没铺的那段也该碰得到");
+        test.assertFalse(RoadLines.planned(seed + 1, box(REMOTE + 140, z, 4)), "别的种子不该答有");
+        int half = Raster.cells(route("test:planned-width", z).points(), RoadKind.TRUNK).values().stream().flatMap(List::stream)
+                .mapToInt(cell -> cell.z() - z).max().orElseThrow();
+        int touching = z + half + Forecast.AVOID_MARGIN + 4;
+        test.assertTrue(RoadLines.planned(seed, box(REMOTE + 140, touching, 4)), "外圈压到路边该算");
+        test.assertFalse(RoadLines.planned(seed, box(REMOTE + 140, touching + 1, 4)), "外圈差一格没压到，不该算");
+        test.succeed();
+    }
+
+    private static BoundingBox box(int x, int z, int half) {
+        return new BoundingBox(x - half, 60, z - half, x + half, 70, z + half);
     }
 }

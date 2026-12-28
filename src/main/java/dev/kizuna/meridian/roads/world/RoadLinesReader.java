@@ -2,6 +2,7 @@ package dev.kizuna.meridian.roads.world;
 
 import dev.kizuna.meridian.roads.api.RoadLines.Stretch;
 import dev.kizuna.meridian.roads.plan.Raster;
+import dev.kizuna.meridian.roads.plan.Rect;
 import dev.kizuna.meridian.roads.plan.Stretches;
 import java.util.HashSet;
 import java.util.List;
@@ -13,6 +14,7 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
 
 /** {@link dev.kizuna.meridian.roads.api.RoadLines} 的实现：查路线索引，不改索引，也不载入区块。 */
 public final class RoadLinesReader {
@@ -94,6 +96,28 @@ public final class RoadLinesReader {
             if (entry.route().paved.contains(chunk) && entry.route().cells().getOrDefault(chunk, List.of()).stream()
                     .anyMatch(cell -> cell.x() == pos.getX() && cell.z() == pos.getZ() && !entry.route().yielded(cell.along()))) {
                 return true;
+            }
+        }
+        return false;
+    }
+
+    /** 只查索引（写时复制，别的线程可读）和路自己算好就不变的格子，不碰存档和区块。 */
+    public static boolean planned(long seed, BoundingBox bounds) {
+        Roads roads = Roads.current();
+        if (roads == null || roads.level.getSeed() != seed) {
+            return false;
+        }
+        Rect area = Forecast.rect(bounds).inflate(Forecast.AVOID_MARGIN);
+        for (int x = area.minX() >> 4; x <= area.maxX() >> 4; x++) {
+            for (int z = area.minZ() >> 4; z <= area.maxZ() >> 4; z++) {
+                long chunk = Raster.chunk(x, z);
+                for (RoadIndex.Entry entry : roads.index.at(chunk)) {
+                    Route route = entry.route();
+                    if (route.cells().getOrDefault(chunk, List.of()).stream().anyMatch(cell -> area.contains(cell.x(), cell.z()))
+                            || route.spans().stream().anyMatch(span -> span.bridge.box().intersects(area))) {
+                        return true;
+                    }
+                }
             }
         }
         return false;

@@ -29,12 +29,14 @@ public final class AvoidGameTest {
     private static final ResourceKey<StructureSet> WAYSIDE = ResourceKey.create(Registries.STRUCTURE_SET,
             Identifier.fromNamespaceAndPath("meridian_wild_houses", "wayside"));
 
-    /** 标签读得进来：点名的模组没装时是空的，不报错，也不影响规划。 */
+    /** 标签读得进来：点名的模组没装时那几项不在里头，不报错，也不影响规划。别的仓（城镇的庄子）往里添的照收。 */
     @GameTest
     public void avoidTagLoadsWithoutTheNamedMods(GameTestHelper test) {
         var sets = test.getLevel().registryAccess().lookupOrThrow(Registries.STRUCTURE_SET);
         test.assertTrue(sets.get(Forecast.AVOID).isPresent(), "标签 #meridian_roads:avoid 没读进来");
-        test.assertTrue(Forecast.avoidSets(RoadsGameTest.overworld(test.getLevel(), SEED)).isEmpty(), "没装 Forge，标签里却有东西");
+        test.assertTrue(Forecast.avoidSets(RoadsGameTest.overworld(test.getLevel(), SEED)).stream()
+                .flatMap(set -> set.unwrapKey().stream()).noneMatch(key -> key.identifier().getNamespace().equals("meridian_forge")),
+                "没装 Forge，标签里却有它的东西");
         test.succeed();
     }
 

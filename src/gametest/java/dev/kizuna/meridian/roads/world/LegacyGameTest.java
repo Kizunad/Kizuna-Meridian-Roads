@@ -293,7 +293,8 @@ public final class LegacyGameTest {
      */
     static List<String> fingerprint(ServerLevel level, long seed) {
         Forecast.Sources sources = RoadsGameTest.overworld(level, seed);
-        Planner planner = new Planner(sources, new RoadStats());
+        // 对照表录的时候还没有要绕开的结构：路按不绕来比。没规划过的区域遇上新添的结构会绕，那是该变的；聚落一座不能变。
+        Planner planner = new Planner(sources, new RoadStats()).sharingForecasts(new RoadStats(), List.of());
         Planner.Result result = planner.region(REGION, REGION, List.of());
         List<String> lines = new ArrayList<>();
         planner.near(REGION, REGION).stream().sorted(Comparator.comparing(Settlement::id)).forEach(s -> lines.add(
